@@ -329,9 +329,14 @@ anything, and gets times and ids, no object names.
 
 A client's write is done once every copy is stored, so the OSD it went to is often
 not the slow one. `slow_ops` puts a write together with the records of its copies
-on the other OSDs, and names the one it waited for. With a disk slowed down in a
-test cluster, 49 of 51 slow writes were traced to its OSD, though most had gone to
-others.
+on the other OSDs, and names the one it waited for. Where no OSD took long, the time
+went between the hosts: `on_the_way` counts those and names the hosts at the ends.
+In a test cluster of three hosts:
+
+| What was done | What `slow_ops` said |
+| --- | --- |
+| The disk of osd.9 slowed down | 52 of 56 slow writes waited for osd.9, though most had gone to others |
+| One host losing 2% of its packets | 189 of 198 were late on the way; that host was at an end of all 97 whose ends are known |
 
 The helper is looked for on port 9942 of every host with an OSD or a monitor;
 `--osd-helper-port` and `--osd-helper-url` say otherwise.

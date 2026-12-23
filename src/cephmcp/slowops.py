@@ -120,6 +120,11 @@ HALF = 0.5
 """What takes this part of the time is what the time went into."""
 
 
+MEMORY = 300.0
+"""Seconds from an operation on in which what its OSD remembers says something of
+it: well within the ten minutes in which an OSD compares them."""
+
+
 @dataclass(frozen=True)
 class Cause:
     """What most of the time of an operation went into."""
@@ -127,17 +132,56 @@ class Cause:
     osds: tuple[int, ...]
     """The OSD it waited for; several: one of them; none: no OSD."""
     why: str
+    leg: tuple[int | None, int] | None = None
+    """On the way: from which OSD to which (none: from the client), if that can be told."""
 
 
-def cause(op: Operation, copies: Mapping[tuple[str, int], Operation]) -> Cause:
-    """What a client's operation waited for most, given the known records of
-    copies by request and OSD."""
+class Records:
+    """What the OSDs told of the copies they stored for others, and what follows
+    from what they didn't tell."""
+
+    def __init__(self, ops: Iterable[Operation] = ()):
+        self._copies: dict[tuple[str, int], Operation] = {}
+        self._of: dict[int, list[Operation]] = defaultdict(list)
+        for op in ops:
+            self._of[op.osd].append(op)
+            if op.what == "copy":
+                self._copies[op.request, op.osd] = op
+
+    def copy(self, request: str, osd: int) -> Operation | None:
+        return self._copies.get((request, osd))
+
+    def would_tell(self, osd: int, at: float, ms: float) -> bool:
+        """Whether the OSD would have told of an operation that took so long. It
+        remembers its slowest ones, so if it kept a faster one that came later,
+        it would have. One that came before may have been told and dropped by then."""
+        return any(op.ms < ms and 0 <= op.at - at <= MEMORY for op in self._of.get(osd, ()))
+
+    def usual_why(self, osd: int, at: float) -> str:
+        """What the copies that the OSD stored slowly around then waited for mostly."""
+        near = [
+            _spent(op)
+            for op in self._of.get(osd, ())
+            if op.what == "copy" and abs(op.at - at) <= MEMORY
+        ]
+        return max(sorted(set(near)), key=near.count) if near else UNKNOWN
+
+
+def _spent(op: Operation) -> str:
+    """What most of the time that an operation spent at its OSD went into."""
+    if (op.queued_ms or 0) >= HALF * op.ms:
+        return QUEUE
+    return WAY if (op.received_ms or 0) >= HALF * op.ms else DRIVES
+
+
+def cause(op: Operation, records: Records) -> Cause:
+    """What a client's operation waited for most, by its own times and by what
+    the OSDs told of its copies."""
     if op.done:
         long = HALF * op.ms
-        if (op.queued_ms or 0) >= long:
-            return Cause((op.osd,), QUEUE)
-        if (op.received_ms or 0) >= long:
-            return Cause((), WAY)
+        spent = _spent(op)
+        if spent != DRIVES:
+            return Cause((op.osd,), QUEUE) if spent == QUEUE else Cause((), WAY, (None, op.osd))
         waited = op.copies_ms or 0
         if waited < long or (op.own_ms or 0) >= HALF * waited:
             return Cause((op.osd,), DRIVES if (op.own_ms or 0) >= long else UNKNOWN)
@@ -148,14 +192,24 @@ def cause(op: Operation, copies: Mapping[tuple[str, int], Operation]) -> Cause:
     else:
         waited = op.ms
     # Its own drives were done long before: it waited for the copies.
-    known = [c for osd in op.copies_on if (c := copies.get((op.request, osd))) is not None]
-    slow = [c for c in known if c.ms >= HALF * waited]
+    known = {osd: c for osd in op.copies_on if (c := records.copy(op.request, osd)) is not None}
+    slow = [c for c in known.values() if c.ms >= HALF * waited]
     if slow:
         worst = max(slow, key=lambda c: c.ms)
-        return Cause((worst.osd,), QUEUE if (worst.queued_ms or 0) >= HALF * worst.ms else DRIVES)
-    silent = tuple(osd for osd in op.copies_on if all(c.osd != osd for c in known))
+        spent = _spent(worst)
+        # An OSD counts from the first byte: one that arrived slowly was slowed down on the way.
+        return Cause((), WAY, (op.osd, worst.osd)) if spent == WAY else Cause((worst.osd,), spent)
+    silent = tuple(
+        osd
+        for osd in op.copies_on
+        if osd not in known and not records.would_tell(osd, op.at, HALF * waited)
+    )
     # Every copy was stored quickly once it was there: the time went between the hosts.
-    return Cause(silent, DRIVES) if silent else Cause((), WAY)
+    if not silent:
+        return Cause((), WAY)
+    whys = {records.usual_why(osd, op.at) for osd in silent}
+    why = whys.pop() if len(whys) == 1 else UNKNOWN
+    return Cause((), WAY) if why == WAY else Cause(silent, why)
 
 
 @dataclass
@@ -171,9 +225,7 @@ class Waits:
     why: dict[str, int] = field(default_factory=lambda: defaultdict(int))
 
 
-def by_osd(
-    ops: Iterable[Operation], copies: Mapping[tuple[str, int], Operation]
-) -> tuple[list[Waits], dict[str, Cause]]:
+def by_osd(ops: Iterable[Operation], records: Records) -> tuple[list[Waits], dict[str, Cause]]:
     """Per OSD what clients' operations waited for there, most first, and the
     cause of each by its request. Where it was one of several OSDs, the one that
     others certainly waited for most is taken, if any stands out."""
@@ -183,7 +235,7 @@ def by_osd(
     def of(osd: int) -> Waits:
         return found.setdefault(osd, Waits(osd))
 
-    causes = {op.request: cause(op, copies) for op in ops}
+    causes = {op.request: cause(op, records) for op in ops}
     for op in ops:
         for osd in {op.osd, *op.copies_on}:
             of(osd).took_part += 1
@@ -202,7 +254,10 @@ def by_osd(
         first, second = ranked[:2]
         if (certain[first], part[first]) == (certain[second], part[second]):
             continue
-        causes[op.request] = Cause((first,), its.why)
+        why = records.usual_why(first, op.at)
+        causes[op.request] = its = Cause((), WAY) if why == WAY else Cause((first,), why)
+        if not its.osds:
+            continue
         waits = of(first)
         waits.operations += 1
         waits.likely += 1
@@ -210,6 +265,44 @@ def by_osd(
         waits.why[its.why] += 1
     ranked_osds = sorted(found.values(), key=lambda w: (-w.seconds, w.osd))
     return [w for w in ranked_osds if w.operations], causes
+
+
+@dataclass
+class End:
+    """A host, or a client's address, at one end of the ways that took long."""
+
+    name: str
+    operations: int = 0
+    others: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    """What was at the other end, and how often."""
+
+
+def ends(
+    ops: Iterable[Operation],
+    causes: Mapping[str, Cause],
+    host_of: Mapping[int, str],
+    host_at: Mapping[str, str],
+) -> tuple[list[End], int]:
+    """Who was at the ends of the ways that took long, most first, and of how
+    many operations both ends are known. Data that is lost is sent again by who
+    sent it, and so is what was only confirmed late: that one host is at an end
+    of them all says more than the direction."""
+    found: dict[str, End] = {}
+    told = 0
+    for op in ops:
+        leg = causes[op.request].leg
+        if leg is None:
+            continue
+        start = host_at.get(op.address, op.address) if leg[0] is None else host_of.get(leg[0], "")
+        end = host_of.get(leg[1], "")
+        if not start or not end:
+            continue
+        told += 1
+        for name, other in {(start, end), (end, start)}:
+            one = found.setdefault(name, End(name))
+            one.operations += 1
+            one.others[other] += 1
+    return sorted(found.values(), key=lambda e: (-e.operations, e.name)), told
 
 
 # --------------------------------------------------------------- reading them
@@ -237,7 +330,7 @@ class OsdHelpers:
         """(host, URL) of each host that may run one; several of a host with several addresses."""
         s = self._settings
         if s.osd_helper_urls:
-            return [(_host(url), url.rstrip("/")) for url in s.osd_helper_urls]
+            return [(host_in(url), url.rstrip("/")) for url in s.osd_helper_urls]
         if self._known and self._metrics.now() - self._known_at < DISCOVERY_TTL:
             return self._known
         hosts = await self._metrics.cluster_hosts()
@@ -291,5 +384,5 @@ class OsdHelpers:
         return sorted(best.values(), key=lambda a: a.host)
 
 
-def _host(url: str) -> str:
+def host_in(url: str) -> str:
     return re.sub(r"^\w+://", "", url).rsplit(":", 1)[0].strip("[]")

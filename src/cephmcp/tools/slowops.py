@@ -12,7 +12,19 @@ from pydantic import Field
 from .. import timeline
 from ..app import App, UsageError
 from ..render import compact, limited, num, pct, table
-from ..slowops import Cause, HostAnswer, Operation, OsdHelpers, Waits, by_osd
+from ..slowops import (
+    WAY,
+    Cause,
+    End,
+    HostAnswer,
+    Operation,
+    OsdHelpers,
+    Records,
+    Waits,
+    by_osd,
+    ends,
+    host_in,
+)
 from .history import window
 
 _CLIENT = re.compile(r"client\.\d{1,20}")
@@ -20,6 +32,9 @@ MOST_SUMMARY = 10
 
 
 def _waited_for(cause: Cause) -> str:
+    if cause.leg is not None:
+        start, end = cause.leg
+        return f"{cause.why}, from {'the client' if start is None else f'osd.{start}'} to osd.{end}"
     if not cause.osds:
         return cause.why
     names = " or ".join(f"osd.{osd}" for osd in cause.osds)
@@ -61,6 +76,20 @@ def osd_rows(waits: list[Waits], host_of: dict[int, str], total: int) -> list[di
             "took_part_in": w.took_part,
         }
         for w in waits
+    ]
+
+
+def way_rows(found: list[End], told: int) -> list[dict[str, Any]]:
+    return [
+        {
+            "host": end.name,
+            "operations": end.operations,
+            "share_pct": pct(end.operations, told, 0),
+            "other_ends": ", ".join(
+                f"{name} ({n})" for name, n in Counter(end.others).most_common(5)
+            ),
+        }
+        for end in found
     ]
 
 
@@ -125,15 +154,21 @@ def register(server: MCPServer, app: App) -> None:
         limit: Annotated[int, Field(ge=1, le=200, description="Operations to list.")] = 20,
     ) -> dict[str, Any]:
         """The slowest client operations of the whole cluster in one call, and
-        what they waited for: the tool for "who made those writes slow", and for
-        whom they were slow.
+        what they waited for: the tool for "who made those writes slow", the disk
+        or the network, and for whom they were slow.
 
         `waited_for` names the OSDs that held operations up, by its own drives
         or its queue. A write waits until every copy is stored, so the OSD a
         client wrote to is often not the slow one: its record is put together
         with those of the copies. `likely_only`: of several OSDs it was one, and
         this is the one that others waited for. An OSD that `took_part_in`
-        nearly all of them is suspicious too. `slowest` lists the operations
+        nearly all of them is suspicious too.
+
+        `on_the_way` counts those that no OSD held up: their data or its
+        confirmation took long between hosts, as when a network loses packets.
+        `hosts` are the ends of those ways, where they can be told; one that is
+        at an end of nearly all of them, with several others, is where to look:
+        its link, port or card. `slowest` lists the operations
         with where the time went, `clients` whose they were. Times are UTC.
 
         Needs the stordash helper on the OSD hosts; without it use daemon_ops,
@@ -154,7 +189,7 @@ def register(server: MCPServer, app: App) -> None:
             )
         host_of = {osd: a.host for a in told for osd in a.osds}
         every = [op for a in told for op in a.operations]
-        copies = {(op.request, op.osd): op for op in every if op.what == "copy"}
+        records = Records(every)
         # Every operation of the period counts for whom others waited; what was asked for is shown.
         ops = [
             op
@@ -162,7 +197,7 @@ def register(server: MCPServer, app: App) -> None:
             if op.what != "copy" and start <= op.at + op.ms / 1000 and op.at <= end
             if op.ms >= at_least_ms
         ]
-        waits, causes = by_osd(ops, copies)
+        waits, causes = by_osd(ops, records)
         chosen = [
             op
             for op in ops
@@ -171,7 +206,7 @@ def register(server: MCPServer, app: App) -> None:
             and (osd is None or osd == op.osd or osd in op.copies_on)
         ]
         if len(chosen) != len(ops):
-            waits, _ = by_osd(chosen, copies)
+            waits, _ = by_osd(chosen, records)
         chosen.sort(key=lambda op: -op.ms)
         images = Counter(op.image for op in chosen if op.image)
         out: dict[str, Any] = {
@@ -181,6 +216,16 @@ def register(server: MCPServer, app: App) -> None:
         if chosen:
             people = client_rows(chosen)
             out["waited_for"] = table(osd_rows(waits[:MOST_SUMMARY], host_of, len(chosen)))
+            late = [op for op in chosen if causes[op.request].why == WAY]
+            if late:
+                found, told_of = ends(late, causes, host_of, {host_in(a.url): a.host for a in told})
+                out["on_the_way"] = {
+                    "operations": len(late),
+                    "share_pct": pct(len(late), len(chosen), 0),
+                    "seconds": num(sum(op.ms for op in late) / 1000, 2),
+                    "ends_known": told_of,
+                    "hosts": table(way_rows(found[:MOST_SUMMARY], told_of)),
+                }
             out["clients"] = limited(people, MOST_SUMMARY, what="clients")
             if len(images) > 1:
                 out["touched"] = [f"{name} ({n})" for name, n in images.most_common(MOST_SUMMARY)]

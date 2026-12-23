@@ -103,7 +103,8 @@ Find out why this Ceph cluster is slow, and where.{about}
 1. perf_overview. Is client I/O competing with recovery or backfill? What are
    the read and write latencies, and is one host or OSD far above the others?
 2. Narrow it down. slow_ops, where its helper runs, names the OSD that slow
-   operations waited for and whose they were. Else:
+   operations waited for and whose they were, or the host whose network
+   delayed them (on_the_way). Else:
    - One OSD or one host stands out: osd_outliers compares every OSD with its
      peers, over time if history exists. Then daemon_ops kind=historic_slow and
      daemon_perf seconds=10 on that OSD. Long "queued_for_pg" or "waiting for
