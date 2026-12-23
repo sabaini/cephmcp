@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import shutil
 import sys
 from collections.abc import Awaitable, Callable, Sequence
@@ -18,6 +17,7 @@ from typing import Any, TypeVar
 
 import anyio
 
+from . import transport
 from .config import Settings
 from .redact import redact_words
 from .runner import CommandError, CommandResult, Runner, run_command
@@ -103,13 +103,20 @@ class _Cli:
         return prefix
 
     def build_argv(self, args: Sequence[str]) -> list[str]:
+        """The whole command line. What is in `args` arrives as it is, also
+        where a shell at the other end of an ssh reads it."""
         prefix = self.prefix()
-        tail = list(args)
-        # ssh hands its arguments to a remote shell as one string, so they need
-        # quoting there; every other prefix passes argv through untouched.
-        if os.path.basename(prefix[0]) == "ssh":
-            tail = [shlex.quote(a) for a in tail]
-        return prefix + tail
+        try:
+            return prefix + transport.quoted(args, transport.shells(prefix))
+        except ValueError as exc:
+            shown = redact_words([*args[: list(args).index(str(exc))], str(exc)])[-1]
+            raise CephError(
+                f"{shown!r} is not passed on: this server doesn't know how the command it "
+                f"reaches the cluster with ({os.path.basename(prefix[0])} ...) hands arguments "
+                "over, and a shell on the way could take this one apart. Only letters, digits "
+                "and @%+=:,./-_ are safe. The operator can write --ceph-cmd without a script of "
+                "its own, as in 'ssh node sudo ceph'."
+            ) from None
 
     def _named(self, args: Sequence[str]) -> str:
         """A command as messages name it."""

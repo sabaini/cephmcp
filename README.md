@@ -396,6 +396,14 @@ cephmcp --ceph-cmd 'cephadm shell -- ceph'          # always matches the cluster
 cephmcp --ceph-conf /etc/ceph/other.conf --ceph-keyring /etc/ceph/other.keyring
 ```
 
+`ssh` hands what it is given to a shell on the other side, so each argument is
+quoted for it, once per `ssh` in the prefix. For that the server has to know the
+programs in the prefix: `ssh`, `sudo`, `env`, `timeout`, `nice`, `ionice`,
+`nohup`, `sshpass`, `lxc`, `incus`, `docker`, `podman`, `nerdctl`, `kubectl`,
+`oc` and `cephadm shell`. With any other, a script of your own say, only
+arguments pass that no shell could take apart: letters, digits and `@%+=:,./-_`.
+That is enough for most commands.
+
 Metric endpoints are fetched over HTTP from where the server runs, so a server
 on a workstation needs a route to the cluster network for metrics (everything
 else keeps working without).
