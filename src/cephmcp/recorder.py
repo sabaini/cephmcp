@@ -23,6 +23,7 @@ from .config import Settings
 from .history import Event, Store, database_path
 from .http import HttpError
 from .metrics import Collection, MetricsHub, rates
+from .topology import is_clean
 
 log = logging.getLogger("cephmcp.recorder")
 T = TypeVar("T")
@@ -93,9 +94,7 @@ def cluster_values(
     osdmap = status.get("osdmap") or {}
     health = (status.get("health") or {}).get("status")
     clean = sum(
-        s.get("count", 0)
-        for s in pgmap.get("pgs_by_state") or []
-        if s.get("state_name") == "active+clean"
+        s.get("count", 0) for s in pgmap.get("pgs_by_state") or [] if is_clean(s.get("state_name"))
     )
     values: dict[str, float | None] = {
         "cluster/health": HEALTH_LEVEL.get(health),

@@ -342,6 +342,17 @@ class Store:
             ).fetchall()
         return [self._change(row) for row in rows]
 
+    def changes_since(self, change_id: int, tool: str) -> list[Change]:
+        """Every journal entry of a tool after this one, newest first. By number:
+        a clock may go back."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, ts, tool, summary, arguments, commands, undo, client, outcome, "
+                "undone_by, undoes FROM changes WHERE id > ? AND tool = ? ORDER BY id DESC",
+                (change_id, tool),
+            ).fetchall()
+        return [self._change(row) for row in rows]
+
     def change(self, change_id: int) -> Change | None:
         with self._lock:
             row = self._db.execute(

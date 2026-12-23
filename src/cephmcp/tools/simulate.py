@@ -13,7 +13,7 @@ from .. import whatif
 from ..app import App, UsageError
 from ..ceph import CephClient, gather
 from ..render import compact
-from ..topology import Topology, build
+from ..topology import Topology, build, is_clean
 from .common import osd_id, word
 
 Scenario = Literal["reboot", "fail", "drain", "add"]
@@ -142,7 +142,7 @@ async def ceph_opinion(
 
 def current_state(state: State, result: whatif.Result) -> None:
     health = (state.status.get("health") or {}).get("status")
-    unclean = sum(1 for pg in state.pgs if pg.get("state") != "active+clean")
+    unclean = sum(1 for pg in state.pgs if not is_clean(pg.get("state")))
     down = sorted(o.id for o in state.topology.osds.values() if not o.up and o.in_)
     if (health and health != "HEALTH_OK") or unclean or down:
         result.sections["cluster_now"] = compact(

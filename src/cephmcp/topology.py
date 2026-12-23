@@ -328,6 +328,12 @@ class Outage:
         return sum(getattr(p, what) for p in self.pools.values())
 
 
+def is_clean(state: str | None) -> bool:
+    """Whether a PG in this state serves I/O and has all its copies where they
+    belong. It may be busy beside that: active+clean+scrubbing+deep, +snaptrim."""
+    return {"active", "clean"} <= set((state or "").split("+"))
+
+
 def _pool_of(pgid: str) -> int:
     head = pgid.split(".", 1)[0]
     return int(head) if head.isdigit() else -1

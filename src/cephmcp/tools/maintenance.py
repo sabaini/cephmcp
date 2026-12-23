@@ -27,6 +27,7 @@ from ..guard import Approval
 from ..http import HttpError
 from ..policy import Denied
 from ..render import compact
+from ..topology import is_clean
 from . import simulate
 from .common import word
 
@@ -255,7 +256,7 @@ def register(server: MCPServer, app: App) -> None:
             "in_transition": sum(
                 n for s, n in states.items() if "peering" in s or "activating" in s
             ),
-            "not_clean": sum(n for s, n in states.items() if s != "active+clean"),
+            "not_clean": sum(n for s, n in states.items() if not is_clean(s)),
             "degraded": sum(n for s, n in states.items() if "degraded" in s or "undersized" in s),
             "flags": sorted(dump.get("flags_set") or []),
         }

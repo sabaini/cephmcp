@@ -19,6 +19,7 @@ from cephmcp.history import RAW_KEEP, Event, Store, database_path
 from cephmcp.metrics import MetricsHub
 from cephmcp.policy import is_read_only
 from cephmcp.recorder import Recorder, cluster_values, diff, fingerprint
+from cephmcp.topology import is_clean
 
 HOUR, DAY = 3600.0, 86400.0
 T0 = 1_794_400_000.0  # 2026-11-11 12:26:40 UTC, a round hour boundary is not needed
@@ -251,6 +252,18 @@ class TestAnalysis:
 
 
 class TestSampling:
+    def test_scrubbing_is_clean(self) -> None:
+        status = json.loads((FIXTURES / "full_status.json").read_text())
+        states = {s["state_name"]: s["count"] for s in status["pgmap"]["pgs_by_state"]}
+        scrubbing = sum(n for name, n in states.items() if "scrubbing" in name)
+        assert scrubbing == 9
+        values = cluster_values(status, None, None, None, None)
+        assert values["cluster/pgs_not_clean"] == 16
+        for clean in ("active+clean", "active+clean+scrubbing+deep", "active+clean+snaptrim"):
+            assert is_clean(clean)
+        for not_clean in ("active+undersized+degraded", "peering", "active", "unknown", "", None):
+            assert not is_clean(not_clean)
+
     def test_values_of_a_sample(self) -> None:
         values = cluster_values(
             load("microceph", "status"),

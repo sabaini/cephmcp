@@ -12,6 +12,8 @@ from conftest import FakeCli, rows
 
 from cephmcp import guard
 from cephmcp.cli import build_parser, settings_from
+from cephmcp.history import Change
+from cephmcp.tools.journal import same_thing
 
 pytestmark = pytest.mark.anyio
 
@@ -369,6 +371,51 @@ class TestUndo:
             "osd pool set rbd nodelete --val=false",
         ]
 
+    async def test_a_later_change_is_found_however_many_came_after(
+        self, harness: Any, cli: FakeCli, clock: Any
+    ) -> None:
+        script(cli, "osd pool set rbd size --val=2", "osd pool set rbd size --val=4")
+        cli.set_json("osd pool get rbd size", {"size": 3})
+        async with harness(mode="admin") as h:
+            await h.call("pool_set", pool="rbd", option="size", value="2")
+            # The clock was set back in between.
+            clock.now -= 3600
+            await h.call("pool_set", pool="rbd", option="size", value="4")
+            store = await h.app.history.store()
+            for n in range(1100):
+                arguments = {"pool": f"p{n}", "option": "size", "value": "2"}
+                store.log_change(clock.now, "pool_set", "x", arguments, [], [], "", "done")
+            message = await h.error("change_undo", change_id=1)
+            assert "change 2 was made later to the same thing" in message
+
+    async def test_what_is_the_same_thing(self) -> None:
+        def flag(targets: list[str] | None, flag: str = "noout") -> Change:
+            arguments = {"action": "set", "flag": flag, "targets": targets}
+            return Change(1, 0.0, "cluster_flags", "", arguments, [], [], "", "done", None, None)
+
+        assert same_thing(flag(["osd.1", "osd.2"]), flag(["osd.2", "osd.1"]))
+        assert same_thing(flag(["osd.1", "osd.2"]), flag(["2"])), "some of the same OSDs"
+        assert same_thing(flag(None), flag(None))
+        assert not same_thing(flag(["osd.1"]), flag(["osd.2"]))
+        assert not same_thing(flag(["osd.1"]), flag(["osd.1"], "noin"))
+        assert not same_thing(flag(["node1"]), flag(None)), "the cluster's flag is another one"
+
+    async def test_undone_once_only(self, harness: Any, cli: FakeCli) -> None:
+        script(cli, "osd pool set rbd size --val=2", "osd pool set rbd size --val=3")
+        cli.set_json("osd pool get rbd size", {"size": 3})
+        async with harness(mode="admin") as h:
+            await h.call("pool_set", pool="rbd", option="size", value="2")
+            failed: list[bool] = []
+
+            async def undo() -> None:
+                failed.append((await h.raw("change_undo", change_id=1))[0])
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(undo)
+                tg.start_soon(undo)
+        assert sorted(failed) == [False, True]
+        assert cli.changes.count("osd pool set rbd size --val=3") == 1
+
     async def test_newest_first(self, harness: Any, cli: FakeCli) -> None:
         script(
             cli,
@@ -719,6 +766,18 @@ class TestMaintenance:
             again = await h.call("maintenance_enter", host="cephmcp-3", confirm=plan["confirm"])
         assert again["applied"] is False and cli.changes == []
         assert again["status"] == "refused: taking this host down is not safe"
+
+    async def test_a_scrub_is_no_change_of_the_plan(self, harness: Any, cli: FakeCli) -> None:
+        microceph_lab(cli)
+        async with harness(mode="admin", microceph_cmd=("microceph",)) as h:
+            plan = await h.call("maintenance_enter", host="cephmcp-3")
+            pgs = cli.load("pg dump pgs_brief")
+            pgs["pg_stats"][0]["state"] = "active+clean+scrubbing+deep"
+            cli.set_json("pg dump pgs_brief", pgs)
+            done = await h.call(
+                "maintenance_enter", host="cephmcp-3", confirm=plan["confirm"], wait=0
+            )
+        assert done["applied"] is True
 
     async def test_calls_at_once_are_judged_one_after_the_other(
         self, harness: Any, cli: FakeCli

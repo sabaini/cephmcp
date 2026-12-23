@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
+from anyio import Lock
 from mcp.server.mcpserver import Context, MCPServer
 from pydantic import Field
 
@@ -17,11 +18,25 @@ from ..render import compact, table
 from .history import window
 
 # The arguments that say what a change was made to, as opposed to what it set.
-SUBJECT = ("pool", "name", "osd", "who", "option", "flag", "targets", "host")
+SUBJECT = ("pool", "name", "osd", "who", "option", "flag", "host")
 
 
-def subject(change: Change) -> tuple[Any, ...]:
-    return (change.tool, *[str(change.arguments.get(k)) for k in SUBJECT])
+def targets(change: Change) -> set[str]:
+    """The OSDs and hosts that a flag was changed for; none: the whole cluster."""
+    names = [str(t) for t in change.arguments.get("targets") or []]
+    return {f"osd.{name}" if name.isdigit() else name for name in names}
+
+
+def same_thing(one: Change, other: Change) -> bool:
+    """Whether two changes are about the same thing, in part at least: undoing
+    the first would then undo some of the second as well."""
+    if one.tool != other.tool or any(
+        str(one.arguments.get(k)) != str(other.arguments.get(k)) for k in SUBJECT
+    ):
+        return False
+    mine, others = targets(one), targets(other)
+    # A flag of the whole cluster is another one than that of a single host.
+    return bool(mine & others) or not (mine or others)
 
 
 def register(server: MCPServer, app: App) -> None:
@@ -105,6 +120,7 @@ def register(server: MCPServer, app: App) -> None:
 
     if not app.settings.admin:
         return
+    one_at_a_time = Lock()
 
     @app.tool(server, title="Undo a change", read_only=False)
     async def change_undo(
@@ -121,63 +137,65 @@ def register(server: MCPServer, app: App) -> None:
         free-form commands, have no automatic undo. The undo is journaled itself.
         """
         app.policy.require("write", "undoing a change")
-        store = await history.store()
-        change = await history.call(store.change, change_id)
-        if change is None:
-            raise UsageError(f"there is no change {change_id}; change_log lists them")
-        if change.outcome != "done":
-            raise UsageError(f"change {change_id} did not succeed ({change.outcome})")
-        if change.undone_by:
-            raise UsageError(f"change {change_id} was already undone, by change {change.undone_by}")
-        if not change.undo:
-            raise UsageError(
-                f"no automatic undo is recorded for change {change_id} ({change.tool}: "
-                f"{change.summary})"
+        async with one_at_a_time:
+            store = await history.store()
+            change = await history.call(store.change, change_id)
+            if change is None:
+                raise UsageError(f"there is no change {change_id}; change_log lists them")
+            if change.outcome != "done":
+                raise UsageError(f"change {change_id} did not succeed ({change.outcome})")
+            if change.undone_by:
+                raise UsageError(
+                    f"change {change_id} was already undone, by change {change.undone_by}"
+                )
+            if not change.undo:
+                raise UsageError(
+                    f"no automatic undo is recorded for change {change_id} ({change.tool}: "
+                    f"{change.summary})"
+                )
+            later = [
+                c
+                for c in await history.call(store.changes_since, change.id, change.tool)
+                if c.outcome == "done"
+                and not c.undone_by
+                and not c.undoes
+                and same_thing(c, change)
+            ]
+            if later:
+                raise UsageError(
+                    f"change {later[0].id} was made later to the same thing ({later[0].summary}); "
+                    "undo that one first"
+                )
+            ran = []
+            outputs = []
+            client = guard.client_name(ctx)
+            summary = f"undo of change {change_id}: {change.summary}"
+            try:
+                for step in change.undo:
+                    tool, args = step[0], list(step[1:])
+                    ran.append(" ".join(step))
+                    if tool == "microceph":
+                        verdict = classify_microceph(args)
+                        app.policy.require(verdict.level, f"`microceph {verdict.command}`")
+                        result = await app.microceph.run(args, timeout=600)
+                    else:
+                        await app.policy.check_ceph(args)
+                        result = await app.ceph.run(args, timeout=300)
+                    output = (result.stdout.strip() + "\n" + result.stderr.strip()).strip()
+                    if output:
+                        outputs.append(output)
+            except CephError as exc:
+                await app.journal(
+                    "change_undo",
+                    summary,
+                    commands=ran,
+                    outcome=f"failed: {str(exc)[:300]}",
+                    client=client,
+                )
+                raise
+            number = await app.journal(
+                "change_undo", summary, commands=ran, client=client, undoes=change_id
             )
-        later = [
-            c
-            for c in await history.call(store.changes, change.ts, float("inf"), 1000)
-            if c.id > change.id
-            and c.outcome == "done"
-            and not c.undone_by
-            and not c.undoes
-            and subject(c) == subject(change)
-        ]
-        if later:
-            raise UsageError(
-                f"change {later[0].id} was made later to the same thing ({later[0].summary}); "
-                "undo that one first"
-            )
-        ran = []
-        outputs = []
-        client = guard.client_name(ctx)
-        summary = f"undo of change {change_id}: {change.summary}"
-        try:
-            for step in change.undo:
-                tool, args = step[0], list(step[1:])
-                ran.append(" ".join(step))
-                if tool == "microceph":
-                    verdict = classify_microceph(args)
-                    app.policy.require(verdict.level, f"`microceph {verdict.command}`")
-                    result = await app.microceph.run(args, timeout=600)
-                else:
-                    await app.policy.check_ceph(args)
-                    result = await app.ceph.run(args, timeout=300)
-                output = (result.stdout.strip() + "\n" + result.stderr.strip()).strip()
-                if output:
-                    outputs.append(output)
-        except CephError as exc:
-            await app.journal(
-                "change_undo",
-                summary,
-                commands=ran,
-                outcome=f"failed: {str(exc)[:300]}",
-                client=client,
-            )
-            raise
-        number = await app.journal(
-            "change_undo", summary, commands=ran, client=client, undoes=change_id
-        )
         return compact(
             {
                 "undone": change_id,
