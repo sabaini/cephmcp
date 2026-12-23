@@ -107,7 +107,7 @@ nfs export info | nfs export ls | nvme-gw show
 orch certmgr cert check | orch certmgr cert get | orch certmgr cert ls
 orch certmgr entity ls | orch certmgr key ls | orch client-keyring ls | orch device ls
 orch hardware status | orch host ls | orch host ok-to-stop | orch ls | orch ps
-orch osd rm status | orch status | orch tuned-profile ls | orch upgrade ls
+orch osd rm status | orch status | orch tuned-profile ls
 orch upgrade status
 osd blacklist ls | osd blocklist ls | osd blocked-by | osd count-metadata
 osd crush class ls | osd crush class ls-osd | osd crush dump
@@ -153,6 +153,18 @@ SECRET_PATTERNS = (
     "fs authorize",
     "dashboard sso show*",
     "cephadm get-ssh-config",
+)
+
+# Commands that only read, and make the cluster contact an address that the
+# caller chooses (a registry, an endpoint) or that lies outside of it. That is
+# more than looking at the cluster: from the managers' network the request may
+# get where the caller can't, and one that hangs holds up the manager.
+OUTBOUND_PATTERNS = (
+    "orch upgrade ls",
+    "orch upgrade check",
+    "telemetry send",
+    "feedback *",
+    "alerts send",
 )
 
 # Commands that can lose data or redundancy, or are hard to undo.
@@ -636,6 +648,12 @@ class Policy:
             raise Denied(
                 "cannot verify the command against the cluster's command list "
                 "(`ceph -h` gave none); the cluster may be unreachable"
+            )
+        if _starts(args, OUTBOUND_PATTERNS) and not self._settings.admin:
+            raise Denied(
+                f"{what} makes the cluster connect to somewhere else, to an address that the "
+                "command may name, so it is not a read-only operation. The operator can "
+                "restart the server with --mode admin."
             )
         self.require(verdict.level, what)
         return verdict

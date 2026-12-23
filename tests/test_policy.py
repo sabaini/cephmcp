@@ -10,14 +10,16 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
-from conftest import FakeCli, fixture
+from conftest import FakeCli, advertise, fixture
 
 from cephmcp.ceph import CephClient
 from cephmcp.config import Settings
 from cephmcp.policy import (
+    OUTBOUND_PATTERNS,
     Denied,
     Policy,
     classify_microceph,
+    is_read_only,
     parse_help,
 )
 
@@ -174,6 +176,26 @@ async def test_option_smuggling_is_refused_in_every_mode(cli: FakeCli, args: lis
 async def test_options_that_redirect_the_client_are_refused(cli: FakeCli, option: str) -> None:
     with pytest.raises(Denied):
         await policy(cli, mode="admin", allow_destructive=True).check_ceph(["status", option])
+
+
+@pytest.mark.anyio
+async def test_commands_that_make_the_cluster_connect_somewhere(cli: FakeCli) -> None:
+    advertise(
+        cli, "orch upgrade ls [<image>] [--tags]", "orch upgrade status", "feedback issue list"
+    )
+    for args in (
+        ["orch", "upgrade", "ls"],
+        ["orch", "upgrade", "ls", "registry.example/x"],
+        ["orch", "upgrade", "ls", "--image=registry.example/x", "--tags"],
+        ["feedback", "issue", "list"],
+    ):
+        with pytest.raises(Denied, match="connect to somewhere else"):
+            await policy(cli).check_ceph(args)
+        assert (await policy(cli, mode="admin").check_ceph(args)).level == "write"
+    assert (await policy(cli).check_ceph(["orch", "upgrade", "status"])).level == "read"
+    # No list has both.
+    for outbound in OUTBOUND_PATTERNS:
+        assert not is_read_only(outbound.replace("*", "x"))
 
 
 @pytest.mark.anyio
