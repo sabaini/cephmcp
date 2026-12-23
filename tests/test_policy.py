@@ -14,7 +14,12 @@ from conftest import FakeCli, fixture
 
 from cephmcp.ceph import CephClient
 from cephmcp.config import Settings
-from cephmcp.policy import Denied, Policy, classify_microceph, parse_help
+from cephmcp.policy import (
+    Denied,
+    Policy,
+    classify_microceph,
+    parse_help,
+)
 
 
 def policy(cli: FakeCli, **settings: object) -> Policy:
@@ -169,6 +174,12 @@ async def test_option_smuggling_is_refused_in_every_mode(cli: FakeCli, args: lis
 async def test_options_that_redirect_the_client_are_refused(cli: FakeCli, option: str) -> None:
     with pytest.raises(Denied):
         await policy(cli, mode="admin", allow_destructive=True).check_ceph(["status", option])
+
+
+@pytest.mark.anyio
+async def test_settings_around_secrets_can_be_read(cli: FakeCli) -> None:
+    for option in ("rgw_keystone_token_cache_size", "mgr/dashboard/PWD_POLICY_ENABLED"):
+        assert not (await policy(cli).check_ceph(["config", "get", "mgr", option])).secret
 
 
 @pytest.mark.anyio

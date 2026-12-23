@@ -17,6 +17,7 @@ from .. import guard
 from ..app import App
 from ..ceph import CephError, gather
 from ..policy import classify_microceph
+from ..redact import redact_words
 from ..render import compact, fmt_bytes
 from .raw import check_args
 
@@ -127,7 +128,7 @@ def register(server: MCPServer, app: App) -> None:
         check_args(args)
         verdict = classify_microceph(args)
         app.policy.require(verdict.level, f"`microceph {verdict.command}`")
-        command = "microceph " + " ".join(args)
+        command = " ".join(["microceph", *redact_words(args)])
         client = guard.client_name(ctx)
         try:
             result = await microceph.run(args, timeout=timeout)

@@ -48,6 +48,7 @@ from typing import Literal
 
 from .ceph import CephClient, CephError
 from .config import Settings
+from .redact import is_sensitive_name
 
 Level = Literal["read", "write", "destructive"]
 
@@ -347,7 +348,6 @@ OPTION = re.compile(r"^--([A-Za-z][A-Za-z0-9_-]*)(?:=(.*))?$", re.DOTALL)
 CONFIRM = "yes_i_really"
 """Confirmation flags (--yes-i-really-mean-it and its kin) make a command destructive."""
 NEGATIVE_NUMBER = re.compile(r"^-\d+(\.\d+)?$")
-SECRET_WORD = re.compile(r"(?i)(passw|secret|token|credential|private|[-_]key$)")
 PGID = re.compile(r"^\d+\.[0-9a-f]+$")
 DAEMON = re.compile(r"^(osd|mon|mgr|mds|client|rgw)(\.[A-Za-z0-9_.*-]+)?$")
 KNOWN_TTL = 3600.0
@@ -607,11 +607,11 @@ class Policy:
         if _starts(words, DESTRUCTIVE_PATTERNS) or dangerous_flag:
             return Verdict("destructive", command or " ".join(words[:3]))
         secret = bool(_starts(words, SECRET_PATTERNS)) or any(
-            SECRET_WORD.search(w) for w in (command or " ".join(words[:3])).split()[1:]
+            is_sensitive_name(w) for w in (command or " ".join(words[:3])).split()[1:]
         )
         if command and _match(command, READ_ONLY_PATTERNS):
             # Reading an option or key that is named like a secret reveals it.
-            secret = secret or any(SECRET_WORD.search(w) for w in words[1:])
+            secret = secret or any(is_sensitive_name(w) for w in words[1:])
             return Verdict("read", command, secret)
         # Unknown to the cluster or not on the read-only list: assume it writes.
         return Verdict("write", command or " ".join(words[:3]), secret, verified=bool(known))

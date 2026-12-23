@@ -17,7 +17,8 @@ MAX_STDERR = 256 * 1024
 
 
 class CommandError(Exception):
-    """A command could not be run at all (missing binary, timeout)."""
+    """A command could not be run at all (missing binary, timeout). The message
+    leaves out its arguments: there may be a secret among them."""
 
 
 @dataclass(frozen=True)
@@ -86,7 +87,7 @@ async def run_command(
                 await process.wait()
             returncode = process.returncode
     except TimeoutError:
-        raise CommandError(f"timed out after {timeout:g}s: {' '.join(argv)}") from None
+        raise CommandError(f"timed out after {timeout:g}s") from None
     except FileNotFoundError:
         raise CommandError(f"command not found: {argv[0]}") from None
     except PermissionError:

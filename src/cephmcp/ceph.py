@@ -19,6 +19,7 @@ from typing import Any, TypeVar
 import anyio
 
 from .config import Settings
+from .redact import redact_words
 from .runner import CommandError, CommandResult, Runner, run_command
 
 if sys.version_info < (3, 11):  # pragma: no cover
@@ -110,6 +111,11 @@ class _Cli:
             tail = [shlex.quote(a) for a in tail]
         return prefix + tail
 
+    def _named(self, args: Sequence[str]) -> str:
+        """A command as messages name it."""
+        words = list(args) if self.settings.allow_secrets else redact_words(list(args))
+        return " ".join([self.tool, *words])
+
     async def _exec(
         self,
         args: Sequence[str],
@@ -119,7 +125,8 @@ class _Cli:
         check: bool,
         options: Sequence[str] = (),
     ) -> CommandResult:
-        """Run `<tool> <options> <args>`. Error messages name only the args."""
+        """Run `<tool> <options> <args>`. Error messages name only the args, with
+        what follows the name of a secret masked."""
         argv = self.build_argv([*options, *args])
         if self._limiter is None:
             self._limiter = anyio.CapacityLimiter(MAX_CONCURRENT_COMMANDS)
@@ -129,11 +136,11 @@ class _Cli:
                     argv, timeout=timeout or self.settings.command_timeout, input=input
                 )
         except CommandError as exc:
-            raise CephError(str(exc)) from None
+            raise CephError(f"`{self._named(args)}`: {exc}") from None
         if check and result.returncode != 0:
             detail = _tail(result.stderr) or _tail(result.stdout) or "no error output"
             raise CephError(
-                f"`{self.tool} {' '.join(args)}` failed (exit {result.returncode}): {detail}",
+                f"`{self._named(args)}` failed (exit {result.returncode}): {detail}",
                 returncode=result.returncode,
             )
         return result

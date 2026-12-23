@@ -86,19 +86,21 @@ class App:
         undoes: int | None = None,
     ) -> int | None:
         """Record a change made through this server. Returns its number, or
-        None if the journal cannot be written (which must not stop the work)."""
+        None if the journal cannot be written (which must not stop the work).
+        Secrets are kept only where an undo may need them: in the arguments
+        and the commands."""
         try:
             store = await self.history.store()
             return await self.history.call(
                 store.log_change,
                 self.clock(),
                 tool,
-                summary,
+                self.scrub(summary),
                 dict(arguments or {}),
                 list(commands),
                 [list(step) for step in undo],
                 client,
-                outcome,
+                self.scrub(outcome),
                 undoes,
             )
         except (CephError, sqlite3.Error, OSError) as exc:

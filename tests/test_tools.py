@@ -420,10 +420,10 @@ class TestCephCommand:
             else "WHO  OPTION  VALUE\nclient.rgw  rgw_keystone_admin_password  hunter2\n"
         )
         async with harness() as h:
-            plain = await h.call("ceph_command", args=["config", "dump"])
+            plain = await h.raw("ceph_command", args=["config", "dump"])
             as_json = await h.raw("ceph_command", args=["config", "dump"], format="json")
             typed = await h.raw("config_get")
-        for text in (plain, as_json[1], typed[1]):
+        for text in (plain[1], as_json[1], typed[1]):
             assert "hunter2" not in text and "<redacted>" in text
         assert '"osd_max_backfills","value":"3"' in as_json[1]
 

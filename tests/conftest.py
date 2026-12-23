@@ -112,6 +112,15 @@ SCENARIO_COMMANDS: dict[str, str] = {
     "config get osd osd_memory_target": "4294967296",
 }
 
+
+def advertise(cli: FakeCli, *signatures: str) -> None:
+    """Have the cluster know more commands than the recorded help has."""
+    answer = cli.responses["-h"]
+    assert isinstance(answer, str)
+    known = fixture(answer) if answer.endswith(".txt") else answer
+    cli.responses["-h"] = known.rstrip("\n") + "\n" + "".join(f"{s:<40} X\n" for s in signatures)
+
+
 GLOBAL_OPTIONS = {"--conf", "--keyring", "--name", "--connect-timeout", "--format"}
 
 
