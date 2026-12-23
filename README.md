@@ -276,9 +276,18 @@ arguments, so the server classifies each command before running it:
   as MicroCeph reads them: `--dry-run=0` is a real run, not a dry run.
 - Commands that read a file take their input through the tool's `input`
   parameter.
-- Keys and passwords are masked in everything the server returns, including
-  commands quoted from the audit log, and commands whose purpose is to print a
-  secret are refused, unless `--allow-secrets`.
+- Reading isn't always harmless. `orch upgrade ls` changes nothing, but makes the
+  manager connect to a registry that the caller names. Such commands need admin
+  mode too.
+- Secrets are masked in everything the server returns, and commands whose purpose
+  is to print one are refused, unless `--allow-secrets`. They are found by their
+  shape (cephx and private keys, tokens, logins in addresses), by the name of
+  their field or option, old and new values in the configuration log included, and
+  inside of JSON that is the value of an option. Of service specifications only
+  what is known to be harmless is shown. Settings and specifications always come
+  as data and never as Ceph's own tables, where a value can't be told for sure
+  from what stands beside it. A password that is stored as something else, a pool's
+  name or an option called `address`, is still shown: names are all there is to go by.
 
 This is a convenience layer, not a security boundary: the server usually holds
 the admin keyring. For a hard guarantee, give it its own identity:
