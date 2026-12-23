@@ -120,6 +120,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="use only the metric endpoints given explicitly",
     )
+    g.add_argument(
+        "--osd-helper-port",
+        type=int,
+        metavar="PORT",
+        help="port of the stordash helper on the OSD hosts, for slow_ops (default 9942)",
+    )
+    g.add_argument(
+        "--osd-helper-url",
+        dest="osd_helper_urls",
+        action="append",
+        metavar="URL",
+        help="address of a stordash helper; repeatable (default: every host of the cluster)",
+    )
     g.add_argument("--prometheus-url", metavar="URL", help="Prometheus server for PromQL queries")
     g.add_argument(
         "--insecure-tls",
@@ -211,6 +224,7 @@ _ARG_FIELDS = (
     "mgr_prometheus_url",
     "ceph_exporter_port",
     "discover_exporters",
+    "osd_helper_port",
     "prometheus_url",
     "tls_verify",
     "max_output_chars",
@@ -234,6 +248,8 @@ def settings_from(args: argparse.Namespace, environ: dict[str, str] | None = Non
         values["microceph_cmd"] = tuple(shlex.split(args.microceph_cmd))
     if args.ceph_exporter_urls:
         values["ceph_exporter_urls"] = tuple(args.ceph_exporter_urls)
+    if args.osd_helper_urls:
+        values["osd_helper_urls"] = tuple(args.osd_helper_urls)
     # Unlike the bare Settings, the command line records by default.
     values.setdefault("record", True)
     if args.no_state:

@@ -47,6 +47,10 @@ class Settings:
     """Explicit ceph-exporter endpoints; default is discovery."""
     ceph_exporter_port: int = 9926
     discover_exporters: bool = True
+    osd_helper_port: int = 9942
+    """Where the stordash helper answers on the OSD hosts, if it runs there."""
+    osd_helper_urls: tuple[str, ...] = ()
+    """Explicit addresses of those helpers; default is every host of the cluster."""
     prometheus_url: str | None = None
     """Prometheus server for PromQL; default is discovery through the orchestrator."""
     prometheus_username: str | None = None
@@ -108,6 +112,8 @@ _ENV = {
     "CEPH_EXPORTER_URLS": ("ceph_exporter_urls", _urls),
     "CEPH_EXPORTER_PORT": ("ceph_exporter_port", int),
     "DISCOVER_EXPORTERS": ("discover_exporters", _flag),
+    "OSD_HELPER_PORT": ("osd_helper_port", int),
+    "OSD_HELPER_URLS": ("osd_helper_urls", _urls),
     "PROMETHEUS_URL": ("prometheus_url", str),
     "PROMETHEUS_USERNAME": ("prometheus_username", str),
     "PROMETHEUS_PASSWORD": ("prometheus_password", str),

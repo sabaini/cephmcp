@@ -81,8 +81,9 @@ Find out what is wrong with this Ceph cluster and what to do about it.{about}
      ceph_command ['pg', '<pgid>', 'query'] and read "recovery_state".
    - Degraded or misplaced only: is recovery progressing? cluster_status shows
      the rate; flags like norecover or nobackfill stop it (cluster_review).
-   - Slow ops: perf_overview, then daemon_ops kind=historic_slow on the OSDs
-     named in health_detail; osd_outliers for a failing disk; io_top for the load.
+   - Slow ops: perf_overview, then slow_ops for the OSD they waited for (without
+     its helper: daemon_ops kind=historic_slow on the OSDs named in
+     health_detail); osd_outliers for a failing disk; io_top for the load.
    - Nearfull or full: osd_list sort_by=used_pct, pool_list, capacity_forecast.
    - Monitors out of quorum or clock skew: daemon_list, cluster_log.
    - Crashes: crash_list, then crash_list crash_id=<id> for the backtrace.
@@ -101,7 +102,8 @@ Find out why this Ceph cluster is slow, and where.{about}
 
 1. perf_overview. Is client I/O competing with recovery or backfill? What are
    the read and write latencies, and is one host or OSD far above the others?
-2. Narrow it down:
+2. Narrow it down. slow_ops, where its helper runs, names the OSD that slow
+   operations waited for and whose they were. Else:
    - One OSD or one host stands out: osd_outliers compares every OSD with its
      peers, over time if history exists. Then daemon_ops kind=historic_slow and
      daemon_perf seconds=10 on that OSD. Long "queued_for_pg" or "waiting for

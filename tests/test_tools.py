@@ -39,6 +39,7 @@ READ_TOOLS = {
     "simulate",
     "change_log",
     "io_top",
+    "slow_ops",
     "chart",
 }
 ADMIN_TOOLS = {

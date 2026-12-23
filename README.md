@@ -14,7 +14,8 @@ Beyond passing commands through, it knows things an operator knows:
 - what would happen (`simulate`: reboot a host, lose a disk, add capacity);
 - how to do risky things safely (`maintenance_enter`: check, approval, apply,
   wait, verify, with a journal and undo);
-- who is causing the load (`io_top`);
+- who is causing the load (`io_top`), and which OSD slow operations waited for
+  (`slow_ops`);
 - and how to go about common tasks (runbooks, offered as slash commands).
 
 It is read-only unless you say otherwise.
@@ -87,6 +88,7 @@ else works and the `chart` tool is not offered.
 | --- | --- |
 | `perf_overview` | One-call picture: throughput, slowest OSDs, op latencies |
 | `io_top` | Where the load comes from: pools, RBD images, clients, CephFS clients, gateways |
+| `slow_ops` | The slowest operations of the whole cluster, whose they were and which OSD they waited for; needs [a helper on the OSD hosts](#the-slowest-operations-of-the-cluster) |
 | `daemon_perf`, `daemon_ops` | A daemon's perf counters; its in-flight, blocked and slow operations |
 | `metrics_sources`, `metrics_search`, `metrics_query`, `metrics_rate` | The exporters' metrics: what exists, current values, rates and latencies over an interval |
 | `prometheus_query` | PromQL against a Prometheus server, including history |
@@ -291,7 +293,7 @@ cephmcp --ceph-name client.mcp --ceph-keyring /etc/ceph/ceph.client.mcp.keyring
 Ceph then refuses every change itself, whatever mode the server is in. What
 queries daemons directly stops working with such an identity, because Ceph
 demands full caps for it: `daemon_perf`, `daemon_ops`, the client part of
-`io_top`, and listing auth entities.
+`io_top`, and listing auth entities. `slow_ops` works with it: it asks no daemon.
 
 ## Who is using the cluster
 
@@ -308,6 +310,31 @@ demands full caps for it: `daemon_perf`, `daemon_ops`, the client part of
   S3 bucket). It changes nothing and needs no module;
 - per CephFS client, from the metadata servers' sessions;
 - per RGW daemon, where its request counters are exported.
+
+## The slowest operations of the cluster
+
+Every OSD remembers its slowest operations, each step with its time. Over the
+network it tells them only to a Ceph identity with full caps on the OSDs
+(`osd 'allow *'`), which may also delete data and change settings: `daemon_ops`
+needs that. `slow_ops` doesn't. It reads what the
+[stordash](https://github.com/sabaini/stordash) helper gives over HTTP on the
+OSD hosts, where the OSDs answer on a local socket:
+
+```sh
+./install.sh --operations-to 192.0.2.10      # on each OSD host; the address of this server
+```
+
+This server can only fetch the finished list. It can't make the helper ask an OSD
+anything, and gets times and ids, no object names.
+
+A client's write is done once every copy is stored, so the OSD it went to is often
+not the slow one. `slow_ops` puts a write together with the records of its copies
+on the other OSDs, and names the one it waited for. With a disk slowed down in a
+test cluster, 49 of 51 slow writes were traced to its OSD, though most had gone to
+others.
+
+The helper is looked for on port 9942 of every host with an OSD or a monitor;
+`--osd-helper-port` and `--osd-helper-url` say otherwise.
 
 ## Metrics
 
@@ -404,6 +431,7 @@ through the environment: `--ceph-cmd` is `CEPHMCP_CEPH_CMD`. See
 | `--command-timeout` | 30 | seconds per command |
 | `--mgr-prometheus-url`, `--ceph-exporter-url`, `--prometheus-url` | discover | metric endpoints |
 | `--no-discover` | | use only the endpoints given explicitly |
+| `--osd-helper-port`, `--osd-helper-url` | 9942, every host | the helpers that `slow_ops` reads |
 | `--insecure-tls` | | do not verify certificates of metric endpoints |
 | `--state-dir` | `~/.local/state/cephmcp` | history and change journal |
 | `--no-state`, `--no-record` | | keep nothing on disk; do not sample the cluster |

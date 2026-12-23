@@ -29,6 +29,7 @@ from .tools import (
     review,
     runbooks,
     simulate,
+    slowops,
     storage,
 )
 
@@ -92,7 +93,8 @@ capacity plan, check-up, upgrade, disk replacement), fetch it with runbook and f
 history_query, capacity_forecast and osd_outliers read the server's own recorded history.
 - What would happen: simulate answers "can I reboot this host", "what if this disk dies", \
 "how much moves if I add disks", without touching anything.
-- Performance: perf_overview first, io_top for who causes the load. Then metrics_rate for \
+- Performance: perf_overview first, io_top for who causes the load, slow_ops for the slowest \
+operations and the OSD they waited for. Then metrics_rate for \
 rates and latencies over an interval, metrics_query for current values, daemon_perf and \
 daemon_ops for one daemon. metrics_search finds metric names; metrics_sources explains \
 what is available.{pictures}{changing}
@@ -143,6 +145,7 @@ def build_server(
     history.register(server, app)
     simulate.register(server, app)
     iotop.register(server, app)
+    slowops.register(server, app)
     raw.register(server, app)
     runbooks.register(server, app)
     if charts_available():

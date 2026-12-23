@@ -235,7 +235,7 @@ class MetricsHub:
             )
             return
         # No orchestrator (MicroCeph, package installs): probe the cluster's hosts.
-        hosts = await self._cluster_hosts()
+        hosts = await self.cluster_hosts()
         candidates = [
             Source(EXPORTER, _url_for(ip, s.ceph_exporter_port), name, "probe")
             for ip, name in list(hosts.items())[:MAX_PROBE_HOSTS]
@@ -243,7 +243,7 @@ class MetricsHub:
         alive = await gather(*[lambda c=c: self._probe(c) for c in candidates])
         found.sources.extend(c for c, ok in zip(candidates, alive, strict=True) if ok)
 
-    async def _cluster_hosts(self) -> dict[str, str]:
+    async def cluster_hosts(self) -> dict[str, str]:
         """IP -> hostname of every host running a mon or an OSD."""
         osds, mons = await gather(
             lambda: self._ceph.try_json(["osd", "metadata"], []),
