@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import anyio.lowlevel
 import httpx2
 import pytest
 from mcp import Client
@@ -162,6 +163,8 @@ class FakeCli:
     async def __call__(
         self, argv: list[str], *, timeout: float = 30.0, input: bytes | None = None
     ) -> CommandResult:
+        # Others get their turn, as while a real command runs.
+        await anyio.lowlevel.checkpoint()
         tool, args = argv[0], list(argv[1:])
         fmt = None
         while len(args) >= 2 and args[0] in GLOBAL_OPTIONS:

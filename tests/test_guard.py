@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import anyio
 import mcp_types as types
 import pytest
 from conftest import FakeCli, rows
@@ -702,14 +703,15 @@ class TestMaintenance:
             entry = await h.call("change_log", change_id=done["change"])
             assert entry["undo_commands"] == ["ceph orch host maintenance exit cephmcp-1"]
 
+    @pytest.mark.parametrize("later", [0, 1, 60])
     async def test_a_plan_that_changed_needs_a_new_confirmation(
-        self, harness: Any, cli: FakeCli, clock: Any
+        self, harness: Any, cli: FakeCli, clock: Any, later: float
     ) -> None:
         microceph_lab(cli)
         async with harness(mode="admin", microceph_cmd=("microceph",)) as h:
             plan = await h.call("maintenance_enter", host="cephmcp-3")
             # Meanwhile an OSD elsewhere goes down: the same host is now a different question.
-            clock.now += 60
+            clock.now += later
             pgs = cli.load("pg dump pgs_brief")
             for pg in pgs["pg_stats"]:
                 pg["acting"] = [o for o in pg["acting"] if o != 1]
@@ -718,15 +720,46 @@ class TestMaintenance:
         assert again["applied"] is False and cli.changes == []
         assert again["status"] == "refused: taking this host down is not safe"
 
+    async def test_calls_at_once_are_judged_one_after_the_other(
+        self, harness: Any, cli: FakeCli
+    ) -> None:
+        """Both have the code of the plan. The second sees what the first one did."""
+        microceph_lab(cli)
+
+        def enter() -> str:
+            set_osds(cli, (5, 6), up=False)
+            pgs = cli.load("pg dump pgs_brief")
+            for pg in pgs["pg_stats"]:
+                pg["acting"] = [o for o in pg["acting"] if o not in (5, 6)]
+            cli.set_json("pg dump pgs_brief", pgs)
+            return "ok"
+
+        cli.microceph[ENTER_3] = enter  # type: ignore[assignment]
+        results: list[dict[str, Any]] = []
+        async with harness(mode="admin", microceph_cmd=("microceph",)) as h:
+            code = (await h.call("maintenance_enter", host="cephmcp-3"))["confirm"]
+
+            async def go() -> None:
+                results.append(
+                    await h.call("maintenance_enter", host="cephmcp-3", confirm=code, wait=0)
+                )
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(go)
+                tg.start_soon(go)
+        assert sorted(r["applied"] for r in results) == [False, True]
+        assert len(cli.changes) == 1
+
+    @pytest.mark.parametrize("later", [0, 1, 30])
     async def test_a_code_is_for_the_plan_it_came_with(
-        self, harness: Any, cli: FakeCli, clock: Any
+        self, harness: Any, cli: FakeCli, clock: Any, later: float
     ) -> None:
         """The assessment and the commands stay the same when the host gains an
         OSD, but it is not what the operator was shown."""
         microceph_lab(cli)
         async with harness(mode="admin", microceph_cmd=("microceph",)) as h:
             plan = await h.call("maintenance_enter", host="cephmcp-3")
-            clock.now += 30
+            clock.now += later
             another_osd(cli)
             again = await h.call("maintenance_enter", host="cephmcp-3", confirm=plan["confirm"])
             assert again["applied"] is False and again["status"] == "confirmation needed"
@@ -735,11 +768,12 @@ class TestMaintenance:
             done = await h.call("maintenance_enter", host="cephmcp-3", confirm=again["confirm"])
             assert done["applied"] is True
 
+    @pytest.mark.parametrize("later", [0, 1, 30])
     @pytest.mark.parametrize("mode", [None, "legacy"])
     async def test_approval_is_for_the_plan_that_was_shown(
-        self, harness: Any, cli: FakeCli, clock: Any, mode: str | None
+        self, harness: Any, cli: FakeCli, clock: Any, mode: str | None, later: float
     ) -> None:
-        """The operator takes a while to answer, and meanwhile the host gains an
+        """While the operator answers, quickly or not, the host gains an
         OSD. What was approved is not what would now be done."""
         microceph_lab(cli)
         asked: list[str] = []
@@ -747,7 +781,7 @@ class TestMaintenance:
         async def slow_yes(context: Any, params: Any) -> types.ElicitResult:
             asked.append(params.message)
             if len(asked) == 1:
-                clock.now += 30
+                clock.now += later
                 another_osd(cli)
             return types.ElicitResult(action="accept", content={"approve": True})
 

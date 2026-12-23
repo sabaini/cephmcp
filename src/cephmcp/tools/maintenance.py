@@ -13,7 +13,7 @@ import contextlib
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
-from anyio import sleep
+from anyio import Lock, sleep
 from mcp.server.elicitation import ElicitationResult
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -31,9 +31,6 @@ from . import simulate
 from .common import word
 
 MICROCEPH, CEPHADM, PLAIN = "MicroCeph", "cephadm", "no orchestrator"
-PLAN_TTL = 5.0
-"""A plan is reused within one call (the approval question and the tool body
-must look at the same one), never across the time a person takes to answer."""
 POLL = 3.0
 Step = list[str]
 
@@ -49,7 +46,6 @@ class Plan:
     stops_daemons: bool
     forced: bool
     code: str = ""
-    made: float = 0.0
     not_active_before: int = 0
     notes: list[str] = field(default_factory=list)
 
@@ -103,15 +99,19 @@ class Plan:
 
 
 class Planner:
-    """Works out, and briefly remembers, the plan for a host. The approval
-    question and the tool itself must look at the same plan."""
+    """Works out the plan for a host, each time from the cluster as it is.
+
+    No plan is kept: what was shown and approved is compared with a new one by
+    its code, however quickly the answer came."""
 
     def __init__(self, app: App):
         self.app = app
         self._deployment: str | None = None
-        self._plans: dict[tuple[str, bool, bool], Plan] = {}
         self.asked: dict[tuple[str, bool, bool], str] = {}
         """The plan each pending question to an operator was about, by its code."""
+        self.one_at_a_time = Lock()
+        """Held from the last look at the cluster until the change is made: two hosts
+        that may each go down alone may not both."""
 
     async def deployment(self) -> str:
         if self._deployment is None:
@@ -124,10 +124,6 @@ class Planner:
         return self._deployment
 
     async def plan(self, host: str, stop_daemons: bool, force: bool) -> Plan:
-        key = (host, stop_daemons, force)
-        cached = self._plans.get(key)
-        if cached and self.app.clock() - cached.made < PLAN_TTL:
-            return cached
         word(host, "host name")
         ceph = self.app.ceph
         state = await simulate.load_state(ceph)
@@ -186,16 +182,11 @@ class Planner:
             undo=undo,
             stops_daemons=stops,
             forced=force,
-            made=self.app.clock(),
             not_active_before=outage.total("already_inactive"),
             notes=notes,
         )
         plan.code = plan.identity()
-        self._plans[key] = plan
         return plan
-
-    def forget(self) -> None:
-        self._plans.clear()
 
 
 def planner(app: App) -> Planner:
@@ -209,6 +200,9 @@ async def approve_maintenance(
     app = guard.app_of(ctx)
     if not app.settings.admin or app.settings.approval == "off":
         return guard.NOT_NEEDED
+    if app.settings.approval != "required" and not guard.can_ask(ctx):
+        # Nobody to ask: the tool shows the plan itself.
+        return guard.ASK_AGENT
     try:
         plan = await planner(app).plan(host, stop_daemons, force)
     except (CephError, HttpError, Denied, UsageError) as exc:
@@ -332,54 +326,57 @@ def register(server: MCPServer, app: App) -> None:
         The change is journaled; maintenance_exit (or change_undo) reverses it.
         """
         policy.require("write", "putting a host into maintenance")
-        plan = await plans.plan(host, stop_daemons, force)
-        if not plan.safe:
-            if not force:
+        async with plans.one_at_a_time:
+            plan = await plans.plan(host, stop_daemons, force)
+            if not plan.safe:
+                if not force:
+                    return compact(
+                        {
+                            "applied": False,
+                            "status": "refused: taking this host down is not safe",
+                            **plan.summary(),
+                        }
+                    )
+                policy.require(
+                    "destructive", "forcing a host into maintenance against the assessment"
+                )
+            if not guard.granted(approval, confirm, plan.code):
                 return compact(
                     {
                         "applied": False,
-                        "status": "refused: taking this host down is not safe",
+                        "status": "confirmation needed",
                         **plan.summary(),
+                        "confirm": plan.code,
+                        "next": "Show this plan to the operator. To go ahead, call "
+                        "maintenance_enter again with the same arguments and "
+                        f"confirm='{plan.code}'.",
                     }
                 )
-            policy.require("destructive", "forcing a host into maintenance against the assessment")
-        if not guard.granted(approval, confirm, plan.code):
-            return compact(
-                {
-                    "applied": False,
-                    "status": "confirmation needed",
-                    **plan.summary(),
-                    "confirm": plan.code,
-                    "next": "Show this plan to the operator. To go ahead, call maintenance_enter "
-                    f"again with the same arguments and confirm='{plan.code}'.",
-                }
-            )
-        if guard.by_person(approval):
-            # The operator answered a question about one particular plan. If the
-            # cluster has changed since it was put, this is a different plan.
-            shown = plans.asked.pop((host, stop_daemons, force), None)
-            if shown != plan.code:
-                raise ToolError(
-                    "Not applied: the cluster changed while the approval was pending, so "
-                    "the plan is no longer the one that was approved. Call maintenance_enter "
-                    "again to have the current plan approved."
+            if guard.by_person(approval):
+                # The operator answered a question about one particular plan. If the
+                # cluster has changed since it was put, this is a different plan.
+                shown = plans.asked.pop((host, stop_daemons, force), None)
+                if shown != plan.code:
+                    raise ToolError(
+                        "Not applied: the cluster changed while the approval was pending, so "
+                        "the plan is no longer the one that was approved. Call maintenance_enter "
+                        "again to have the current plan approved."
+                    )
+            client = guard.client_name(ctx)
+            arguments = {"host": host, "stop_daemons": stop_daemons, "force": force}
+            summary = f"host {host} into maintenance ({plan.deployment})"
+            try:
+                ran, outputs = await run_steps(plan.steps)
+            except CephError as exc:
+                await app.journal(
+                    "maintenance_enter",
+                    summary,
+                    arguments=arguments,
+                    commands=plan.commands(),
+                    outcome=f"failed: {str(exc)[:300]}",
+                    client=client,
                 )
-        plans.forget()
-        client = guard.client_name(ctx)
-        arguments = {"host": host, "stop_daemons": stop_daemons, "force": force}
-        summary = f"host {host} into maintenance ({plan.deployment})"
-        try:
-            ran, outputs = await run_steps(plan.steps)
-        except CephError as exc:
-            await app.journal(
-                "maintenance_enter",
-                summary,
-                arguments=arguments,
-                commands=plan.commands(),
-                outcome=f"failed: {str(exc)[:300]}",
-                client=client,
-            )
-            raise
+                raise
         change = await app.journal(
             "maintenance_enter",
             summary,
@@ -484,7 +481,6 @@ def register(server: MCPServer, app: App) -> None:
         state = await simulate.load_state(ceph)
         osds = sorted(simulate.resolve(state, [host], None))
         deployment = await plans.deployment()
-        plans.forget()
         client = guard.client_name(ctx)
         arguments = {"host": host, "even_if_down": even_if_down}
         ran: list[str] = []
