@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import time
 from typing import Annotated, Any, Literal
 
@@ -12,6 +11,7 @@ from pydantic import Field
 
 from ..app import App, UsageError
 from ..ceph import CephError, gather
+from ..patterns import Pattern
 from ..render import compact, limited, num
 from .common import config_option, config_value, config_who, daemon_name
 
@@ -29,7 +29,7 @@ def perf_rows(
     dump: dict[str, Any],
     schema: dict[str, Any],
     *,
-    match: re.Pattern[str] | None,
+    match: Pattern | None,
     include_zero: bool,
     earlier: dict[str, Any] | None = None,
     elapsed: float = 0.0,
@@ -41,7 +41,7 @@ def perf_rows(
             full = f"{group}.{name}"
             meta = (schema.get(group) or {}).get(name) or {}
             if match is not None:
-                if not match.search(full):
+                if not match.fits(full):
                     continue
             elif meta.get("priority", 0) < DEFAULT_PRIORITY:
                 continue
@@ -259,12 +259,7 @@ def register(server: MCPServer, app: App) -> None:
         problem. Plain counters show their value and, when sampled, per_sec.
         """
         daemon_name(daemon)
-        pattern = None
-        if match:
-            try:
-                pattern = re.compile(match)
-            except re.error as exc:
-                raise UsageError(f"invalid regular expression: {exc}") from None
+        pattern = Pattern(match, search=True) if match else None
         kind = daemon.split(".", 1)[0]
         target = "mgr" if kind == "mgr" else daemon
 

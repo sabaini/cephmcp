@@ -117,7 +117,10 @@ def register(server: MCPServer, app: App) -> None:
             ),
         ],
         timeout: Annotated[
-            float | None, Field(ge=1, le=1800, description="Seconds to wait; default 30.")
+            float | None,
+            Field(
+                ge=1, le=1800, description="Seconds to wait; default 30. Few calls may wait longer."
+            ),
         ] = None,
     ) -> str:
         """Run a `microceph` command: manage the nodes' disks (OSDs) and services
@@ -131,7 +134,7 @@ def register(server: MCPServer, app: App) -> None:
         command = " ".join(["microceph", *redact_words(args)])
         client = guard.client_name(ctx)
         try:
-            result = await microceph.run(args, timeout=timeout)
+            result = await microceph.run(args, timeout=timeout, asked=True)
         except CephError as exc:
             if verdict.level != "read":
                 await app.journal(

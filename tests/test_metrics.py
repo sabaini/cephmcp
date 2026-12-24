@@ -171,6 +171,20 @@ def test_merge_takes_perf_counters_from_the_exporter_only() -> None:
     assert len(merged["ceph_osd_up"].samples) == 1
 
 
+@pytest.mark.anyio
+async def test_an_answer_that_is_too_much(
+    harness: Any, net: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A query may match every series there is: what comes is not read to its end."""
+    monkeypatch.setattr("cephmcp.tools.perf.MOST_ANSWER", 1 << 20)
+    series = {"metric": {"x": "y" * 1000}, "value": [0, "1"]}
+    data = {"resultType": "vector", "result": [series] * 2000}
+    net.prometheus = {"status": "success", "data": data}
+    async with harness(prometheus_url=PROMETHEUS_URL) as h:
+        message = await h.error("prometheus_query", query='{__name__=~".+"}')
+    assert "more than 1 MiB; ask for less" in message
+
+
 class TestQuery:
     async def test_search(self, harness: Make) -> None:
         async with harness() as h:
@@ -215,8 +229,8 @@ class TestQuery:
     async def test_mistakes_get_useful_errors(self, harness: Make) -> None:
         async with harness() as h:
             assert "metrics_search" in await h.error("metrics_query", metric="ceph_nope")
-            assert "invalid regular expression" in await h.error("metrics_query", metric="ceph_(")
-            assert "invalid" in await h.error(
+            assert "not a valid regular" in await h.error("metrics_query", metric="ceph_(")
+            assert "label x is not a valid" in await h.error(
                 "metrics_query", metric="ceph_osd_up", labels={"x": "("}
             )
             assert "aggregate" in await h.error(

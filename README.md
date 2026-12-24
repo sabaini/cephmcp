@@ -304,6 +304,27 @@ queries daemons directly stops working with such an identity, because Ceph
 demands full caps for it: `daemon_perf`, `daemon_ops`, the client part of
 `io_top`, and listing auth entities. `slow_ops` works with it: it asks no daemon.
 
+## Several clients
+
+One server may have several clients, and an agent may ask for more than it means to.
+So that a simple question always gets its answer:
+
+- At most eight commands run on the cluster at once. A client that has none running
+  gets a place beyond these at once, and a place that becomes free goes to the client
+  with the fewest.
+- A `ceph_command` or `microceph_command` with a longer `timeout` than usual runs
+  beside the others. Each client may have three of them, all together eight; more are
+  refused.
+- Regular expressions, as `metrics_search` and others take them, may repeat a
+  character or a set but no group, and only a few times: `bluestore.*commit` and
+  `ceph_pg_(degraded|undersized)` work, `(\w+\s?)*` is refused. Python can't be
+  interrupted while it tries one, and such a pattern may take it years.
+- An answer of Prometheus with more than 32 MiB is given up on.
+
+Clients are told apart by their address and the name they give. This keeps them from
+getting in each other's way. It doesn't stop one that means harm: for that, let only
+those reach the server whom you trust.
+
 ## Who is using the cluster
 
 `io_top` answers "who is hammering the cluster":

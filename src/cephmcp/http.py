@@ -8,6 +8,9 @@ import httpx2
 
 from .config import Settings
 
+MOST_BYTES = 256 << 20
+"""An exporter of a thousand OSDs gives some tens of MiB."""
+
 
 class HttpError(Exception):
     """An HTTP request failed. The message is safe to show to the model."""
@@ -49,21 +52,34 @@ class Http:
         data: dict[str, Any] | None = None,
         auth: tuple[str, str] | None = None,
         timeout: float | None = None,
+        most: int = MOST_BYTES,
     ) -> httpx2.Response:
+        """The answer, read whole. One of more than `most` bytes is given up on:
+        a query may match everything there is."""
+        body = bytearray()
         try:
-            response = await self._get_client().request(
+            async with self._get_client().stream(
                 method,
                 url,
                 params=params,
                 data=data,
                 auth=auth,
                 timeout=timeout if timeout is not None else self._settings.http_timeout,
-            )
+            ) as response:
+                async for chunk in response.aiter_bytes():
+                    body += chunk
+                    if len(body) > most:
+                        raise HttpError(
+                            f"{url} answered with more than {most >> 20} MiB; ask for less"
+                        )
         except httpx2.TimeoutException:
             raise HttpError(f"timed out connecting to {url}") from None
         except httpx2.HTTPError as exc:
             raise HttpError(f"cannot reach {url}: {exc or type(exc).__name__}") from None
-        return response
+        kind = response.headers.get("content-type", "")
+        return httpx2.Response(
+            response.status_code, headers={"content-type": kind}, content=bytes(body)
+        )
 
     async def get_text(self, url: str, *, timeout: float | None = None) -> str:
         response = await self.request("GET", url, timeout=timeout)

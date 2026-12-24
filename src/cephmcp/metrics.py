@@ -22,6 +22,7 @@ from . import promtext
 from .ceph import CephClient, gather
 from .config import Settings
 from .http import Http, HttpError
+from .patterns import Pattern
 from .promtext import Metric, Sample
 
 MGR = "mgr-prometheus"
@@ -379,15 +380,6 @@ def merge(scrapes: Iterable[Scrape]) -> dict[str, Metric]:
 # ------------------------------------------------------------------ selection
 
 
-def compile_pattern(pattern: str, what: str) -> re.Pattern[str]:
-    if len(pattern) > 300:
-        raise ValueError(f"{what} is too long")
-    try:
-        return re.compile(pattern)
-    except re.error as exc:
-        raise ValueError(f"invalid regular expression for {what}: {exc}") from None
-
-
 def select(
     metrics: Mapping[str, Metric],
     name: str,
@@ -395,14 +387,17 @@ def select(
 ) -> list[tuple[str, Sample]]:
     """Samples whose metric name fully matches `name` (a regex) and whose
     labels fully match the given regexes. A missing label matches only ''."""
-    name_re = compile_pattern(name, "metric name")
-    label_res = {k: compile_pattern(v, f"label {k}") for k, v in (labels or {}).items()}
+    label_res = {k: Pattern(v, f"label {k}") for k, v in (labels or {}).items()}
     out: list[tuple[str, Sample]] = []
     exact = metrics.get(name)
-    names = [name] if exact is not None else [n for n in metrics if name_re.fullmatch(n)]
+    if exact is not None:
+        names = [name]
+    else:
+        name_re = Pattern(name, "the metric name")
+        names = [n for n in metrics if name_re.fits(n)]
     for metric_name in names:
         for sample in metrics[metric_name].samples:
-            if all(rx.fullmatch(sample.label(k)) for k, rx in label_res.items()):
+            if all(rx.fits(sample.label(k)) for k, rx in label_res.items()):
                 out.append((metric_name, sample))
     return out
 

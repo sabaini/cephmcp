@@ -367,7 +367,7 @@ class TestDaemons:
 
     async def test_daemon_perf_bad_pattern(self, harness: Make) -> None:
         async with harness() as h:
-            assert "invalid regular expression" in await h.error(
+            assert "not a valid regular expression" in await h.error(
                 "daemon_perf", daemon="osd.0", match="("
             )
 

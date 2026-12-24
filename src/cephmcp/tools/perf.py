@@ -20,11 +20,12 @@ from ..metrics import (
     Collection,
     Labels,
     aggregate,
-    compile_pattern,
     rates,
     select,
 )
+from ..patterns import Pattern
 from ..render import compact, fmt_rate, limited, num, table
+from ..turns import Places
 from .cluster import digest_status
 from .storage import osd_rows
 
@@ -63,13 +64,6 @@ def sample_table(
     if common:
         out["common"] = common
     return out
-
-
-def _wrap(fn: Any, what: str) -> Any:
-    try:
-        return fn()
-    except ValueError as exc:
-        raise UsageError(f"{what}: {exc}") from None
 
 
 def _reduce(
@@ -141,7 +135,13 @@ def parse_time(value: str | None, now: float) -> float | str | None:
         return value  # let Prometheus parse a timestamp
 
 
+MOST_QUERIES = 4
+"""Queries of clients that Prometheus works on at once."""
+MOST_ANSWER = 32 << 20
+
+
 def register(server: MCPServer, app: App) -> None:
+    queries = Places(MOST_QUERIES)
     hub = app.metrics
     ceph = app.ceph
 
@@ -251,10 +251,7 @@ def register(server: MCPServer, app: App) -> None:
                 "families": dict(sorted(families.items(), key=lambda kv: -kv[1])),
                 "hint": "pass a pattern, e.g. 'ceph_osd_op' or 'latency', to list metrics",
             }
-        try:
-            rx = re.compile(pattern, re.IGNORECASE)
-        except re.error as exc:
-            raise UsageError(f"invalid regular expression: {exc}") from None
+        rx = Pattern(pattern, search=True, ignore_case=True)
         rows = [
             {
                 "name": m.name,
@@ -265,7 +262,7 @@ def register(server: MCPServer, app: App) -> None:
                 "help": m.help[:140] or None,
             }
             for m in sorted(collection.metrics.values(), key=lambda m: m.name)
-            if rx.search(m.name) or rx.search(m.help)
+            if rx.fits(m.name) or rx.fits(m.help)
         ]
         return limited(rows, limit, what="metrics")
 
@@ -307,17 +304,12 @@ def register(server: MCPServer, app: App) -> None:
         """
         collection = await collect()
         enrich = collection.enricher()
-        selected = _wrap(lambda: select(collection.metrics, metric), "metric")
+        selected = select(collection.metrics, metric)
         rows: list[Row] = [(name, enrich(s.labels), s.value) for name, s in selected]
         if labels:
-            patterns = _wrap(
-                lambda: {k: compile_pattern(v, f"label {k}") for k, v in labels.items()},
-                "invalid label pattern",
-            )
+            patterns = {k: Pattern(v, f"label {k}") for k, v in labels.items()}
             rows = [
-                r
-                for r in rows
-                if all(rx.fullmatch(dict(r[1]).get(k, "")) for k, rx in patterns.items())
+                r for r in rows if all(rx.fits(dict(r[1]).get(k, "")) for k, rx in patterns.items())
             ]
         if not selected:
             raise UsageError(f"no metric matches {metric!r}; use metrics_search to find names")
@@ -366,25 +358,23 @@ def register(server: MCPServer, app: App) -> None:
         figure to look at for a current slowdown (the plain _sum/_count ratio
         is an average since daemon start). This call takes `seconds` to return.
         """
+        # Before anyone waits for a sample.
+        patterns = {k: Pattern(v, f"label {k}") for k, v in (labels or {}).items()}
         first = await collect()
         pair = metric not in first.metrics and f"{metric}_sum" in first.metrics
         names = (
             [f"{metric}_sum", f"{metric}_count"]
             if pair
-            else [n for n, _ in _wrap(lambda: select(first.metrics, metric), "metric")]
+            else [n for n, _ in select(first.metrics, metric)]
         )
         if not names:
             raise UsageError(f"no metric matches {metric!r}; use metrics_search to find names")
         before, after, elapsed, note = await sample_twice(seconds, set(names))
         enrich = after.enricher()
-        patterns = _wrap(
-            lambda: {k: compile_pattern(v, f"label {k}") for k, v in (labels or {}).items()},
-            "invalid label pattern",
-        )
 
         def keep(lb: Labels) -> bool:
             lookup = dict(lb)
-            return all(rx.fullmatch(lookup.get(k, "")) for k, rx in patterns.items())
+            return all(rx.fits(lookup.get(k, "")) for k, rx in patterns.items())
 
         if pair:
             lat = [r for r in latency_rows(before, after, metric, None) if keep(r[0])]
@@ -392,10 +382,7 @@ def register(server: MCPServer, app: App) -> None:
             summary.sort(key=lambda r: r[1]["avg_ms"] or 0, reverse=True)
             out = sample_table(((metric, lb, v) for lb, v in summary[: top or None]), limit)
         else:
-            rows = [
-                (n, enrich(lb), v)
-                for n, lb, v in _wrap(lambda: rates(before, after, metric), "metric")
-            ]
+            rows = [(n, enrich(lb), v) for n, lb, v in rates(before, after, metric)]
             rows = _reduce([r for r in rows if keep(r[1])], aggregate, group_by, top)
             out = sample_table(((n, lb, {"per_sec": num(v, 3)}) for n, lb, v in rows), limit)
         out["interval_s"] = num(elapsed, 1)
@@ -584,7 +571,10 @@ def register(server: MCPServer, app: App) -> None:
                 step = max(1.0, round(span / 60))
             path = "/api/v1/query_range"
             params = {"query": query, "start": t0, "end": t1, "step": step}
-        response = await app.http.request("POST", base + path, data=params, auth=auth)
+        async with queries.one():
+            response = await app.http.request(
+                "POST", base + path, data=params, auth=auth, most=MOST_ANSWER
+            )
         try:
             body = response.json()
         except ValueError:

@@ -80,7 +80,10 @@ def register(server: MCPServer, app: App) -> None:
             ),
         ] = "",
         timeout: Annotated[
-            float | None, Field(ge=1, le=900, description="Seconds to wait; default 30.")
+            float | None,
+            Field(
+                ge=1, le=900, description="Seconds to wait; default 30. Few calls may wait longer."
+            ),
         ] = None,
     ) -> Any:
         """Run a `ceph` CLI command and return its output. Use this for anything
@@ -107,7 +110,11 @@ def register(server: MCPServer, app: App) -> None:
         decode = format == "json" or structured
         try:
             result = await app.ceph.run(
-                argv, fmt="json" if decode else None, timeout=timeout, input=stdin
+                argv,
+                fmt="json" if decode else None,
+                timeout=timeout,
+                input=stdin,
+                asked=True,
             )
         except CephError as exc:
             if verdict.level != "read":

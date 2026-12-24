@@ -32,6 +32,7 @@ from .tools import (
     slowops,
     storage,
 )
+from .turns import know_client
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
@@ -136,6 +137,7 @@ def build_server(
         version=__version__,
         lifespan=lifespan,
         log_level=log_level,
+        middleware=[know_client],
     )
     cluster.register(server, app)
     review.register(server, app)

@@ -21,6 +21,7 @@ from . import transport
 from .config import Settings
 from .redact import redact_words
 from .runner import CommandError, CommandResult, Runner, run_command
+from .turns import LongCalls, Places
 
 if sys.version_info < (3, 11):  # pragma: no cover
     from exceptiongroup import BaseExceptionGroup  # anyio depends on it there
@@ -28,6 +29,9 @@ if sys.version_info < (3, 11):  # pragma: no cover
 T = TypeVar("T")
 
 MAX_CONCURRENT_COMMANDS = 8
+MAX_LONG_CALLS = 3
+"""Of one client. They don't take part in the above."""
+MAX_LONG_CALLS_IN_ALL = 8
 
 
 class CephError(Exception):
@@ -79,7 +83,8 @@ class _Cli:
         self.settings = settings
         self._runner = runner
         self._prefix: list[str] | None = list(prefix) or None
-        self._limiter: anyio.CapacityLimiter | None = None
+        self._places = Places(MAX_CONCURRENT_COMMANDS)
+        self._long = LongCalls(MAX_LONG_CALLS, MAX_LONG_CALLS_IN_ALL)
 
     def locate(self) -> list[str] | None:
         """The argv prefix, autodetected if it was not configured. None if absent."""
@@ -131,17 +136,20 @@ class _Cli:
         input: bytes | None,
         check: bool,
         options: Sequence[str] = (),
+        asked: bool = False,
     ) -> CommandResult:
         """Run `<tool> <options> <args>`. Error messages name only the args, with
-        what follows the name of a secret masked."""
+        what follows the name of a secret masked. `asked`: the timeout is what a
+        client wants, not what the server knows the command to need."""
         argv = self.build_argv([*options, *args])
-        if self._limiter is None:
-            self._limiter = anyio.CapacityLimiter(MAX_CONCURRENT_COMMANDS)
+        usual = self.settings.command_timeout
         try:
-            async with self._limiter:
-                result = await self._runner(
-                    argv, timeout=timeout or self.settings.command_timeout, input=input
-                )
+            if asked and timeout is not None and timeout > usual:
+                with self._long.one():
+                    result = await self._runner(argv, timeout=timeout, input=input)
+            else:
+                async with self._places.one():
+                    result = await self._runner(argv, timeout=timeout or usual, input=input)
         except CommandError as exc:
             raise CephError(f"`{self._named(args)}`: {exc}") from None
         if check and result.returncode != 0:
@@ -187,10 +195,16 @@ class CephClient(_Cli):
         timeout: float | None = None,
         input: bytes | None = None,
         check: bool = True,
+        asked: bool = False,
     ) -> CommandResult:
         """Run `ceph <args>`. Raises CephError on failure unless check=False."""
         return await self._exec(
-            args, timeout=timeout, input=input, check=check, options=self._options(fmt)
+            args,
+            timeout=timeout,
+            input=input,
+            check=check,
+            options=self._options(fmt),
+            asked=asked,
         )
 
     async def json(self, args: Sequence[str], *, timeout: float | None = None) -> Any:
@@ -230,6 +244,11 @@ class MicroCephClient(_Cli):
         return self.locate() is not None
 
     async def run(
-        self, args: Sequence[str], *, timeout: float | None = None, check: bool = True
+        self,
+        args: Sequence[str],
+        *,
+        timeout: float | None = None,
+        check: bool = True,
+        asked: bool = False,
     ) -> CommandResult:
-        return await self._exec(args, timeout=timeout, input=None, check=check)
+        return await self._exec(args, timeout=timeout, input=None, check=check, asked=asked)

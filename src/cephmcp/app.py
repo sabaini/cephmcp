@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
+import anyio
 import httpx2
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -22,10 +23,12 @@ from .ceph import CephClient, CephError, MicroCephClient
 from .config import Settings
 from .http import Http, HttpError
 from .metrics import MetricsHub
+from .patterns import PatternError
 from .policy import Denied, Policy
 from .recorder import History, Recorder
 from .redact import redact_obj, redact_text
 from .runner import Runner, run_command
+from .turns import Busy
 
 F = TypeVar("F", bound=Callable[..., Awaitable[Any]])
 log = logging.getLogger("cephmcp")
@@ -142,12 +145,13 @@ class App:
             async def wrapper(*args: Any, **kwargs: Any) -> Any:
                 try:
                     result = await fn(*args, **kwargs)
-                except (CephError, HttpError, Denied, UsageError) as exc:
+                except (CephError, HttpError, Denied, UsageError, PatternError, Busy) as exc:
                     raise ToolError(self.scrub(str(exc))) from None
                 if isinstance(result, list) and any(isinstance(r, Image) for r in result):
                     # Pictures pass through; what comes with them is rendered as usual.
                     return [r if isinstance(r, Image) else self.render(r) for r in result]
-                return self.render(result)
+                # A long answer takes seconds to go through: others have their turn meanwhile.
+                return await anyio.to_thread.run_sync(self.render, result)
 
             description = inspect.cleandoc(fn.__doc__ or "")
             if note:
