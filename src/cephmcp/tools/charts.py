@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import re
 import statistics
+from collections.abc import Callable
+from functools import partial
 from typing import Annotated, Any, Literal
 
+import anyio.to_thread
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.utilities.types import Image
 from pydantic import Field
@@ -15,12 +18,16 @@ from .. import charts, timeline
 from ..analysis import buckets
 from ..app import App, UsageError
 from ..ceph import gather
-from ..render import compact, fmt_bytes, num, pct
+from ..render import compact, fmt_bytes, limited, num, pct
+from ..timeline import fmt_span
 from ..topology import build
-from .history import DAY, capacity_basis, describe_shift, shift_of, span, window
+from .common import window
+from .history import DAY, capacity_basis, describe_shift, shift_of
 
 MAX_PANELS = 4
 MAX_LINES = 40
+MAX_CELLS = 1200
+"""OSDs in one picture. More could neither be read nor drawn in reasonable time."""
 DRAWN_POINTS = 240
 GridMetric = Literal["used_pct", "commit_ms", "apply_ms", "pgs"]
 TITLES = {
@@ -48,6 +55,18 @@ def panel_title(names: list[str]) -> str:
     return f"{kind}/*/{names[0].rpartition('/')[2]}"
 
 
+def _figure(cell: charts.Cell) -> float | str:
+    if cell.value is not None:
+        return num(cell.value, 1)
+    # One that is up may have told nothing all the same.
+    return "down" if cell.label.endswith(" down") else "unknown"
+
+
+async def in_thread(draw: Callable[..., bytes], *args: Any, **kwargs: Any) -> bytes:
+    """A picture takes a second or more: others have their turn meanwhile."""
+    return await anyio.to_thread.run_sync(partial(draw, *args, **kwargs))
+
+
 def register(server: MCPServer, app: App) -> None:
     ceph, history = app.ceph, app.history
 
@@ -73,9 +92,11 @@ def register(server: MCPServer, app: App) -> None:
             groups.setdefault(name.rpartition("/")[2], []).append(name)
         dropped = max(0, len(groups) - MAX_PANELS)
         panels, table_rows = [], []
+        undrawn = 0
         for metric, names in list(groups.items())[:MAX_PANELS]:
             unit = charts.unit_of(metric)
             lines = []
+            undrawn += max(0, len(names) - MAX_LINES)
             for name in names[:MAX_LINES]:
                 drawn = [
                     (t + (end - start) / DRAWN_POINTS / 2, avg)
@@ -99,17 +120,22 @@ def register(server: MCPServer, app: App) -> None:
             note = f"{others} of {len(lines)} in grey" if others else ""
             panels.append(charts.Panel(panel_title(names), unit, lines, note=note))
         cover = f"{charts.clock(start)} to {charts.clock(end)} UTC"
-        png = charts.line_chart(
-            ", ".join(patterns)[:90], f"{cover} · recorded by cephmcp", panels, start, end, theme
+        png = await in_thread(
+            charts.line_chart,
+            ", ".join(patterns)[:90],
+            f"{cover} · recorded by cephmcp",
+            panels,
+            start,
+            end,
+            theme,
         )
+        missing = [f"{dropped} more metrics"] if dropped else []
+        missing += [f"{undrawn} more series"] if undrawn else []
         summary = {
             "chart": "lines over time, one panel per unit",
             "period": {"from": timeline.fmt_time(start), "to": timeline.fmt_time(end)},
-            "series": {
-                "columns": list(table_rows[0]),
-                "rows": [list(r.values()) for r in table_rows[:MAX_LINES]],
-            },
-            "not_drawn": f"{dropped} more metrics; narrow the pattern" if dropped else None,
+            "series": limited(table_rows, MAX_LINES, what="series"),
+            "not_drawn": f"{' and '.join(missing)}; narrow the pattern" if missing else None,
         }
         return [Image(data=png, format="png"), compact(summary)]
 
@@ -149,7 +175,7 @@ def register(server: MCPServer, app: App) -> None:
             middle = statistics.median(known)
             domain, limit = (0.0, max(max(known), 10.0)), max(50.0, 3 * middle)
             flag_note = "more than 3 times the median, and over 50 ms"
-        rows = []
+        rows, picture, room = [], [], MAX_CELLS
         for host, osds in sorted(topo.hosts().items()):
             cells = [
                 charts.Cell(
@@ -160,6 +186,9 @@ def register(server: MCPServer, app: App) -> None:
                 for o in sorted(osds, key=lambda o: o.id)
             ]
             rows.append((host, cells))
+            if room > 0:
+                picture.append((host, cells[:room]))
+            room -= len(cells)
         flagged = [c.label for _, cells in rows for c in cells if c.flagged]
         worst = max(
             topo.osds.values(), key=lambda o: values[o.id] if values[o.id] is not None else -1
@@ -169,10 +198,11 @@ def register(server: MCPServer, app: App) -> None:
             f"{charts.fmt(statistics.median(known), unit)} · highest osd.{worst.id} "
             f"{charts.fmt(values[worst.id] or 0, unit)}"
         )
-        png = charts.osd_grid(
+        png = await in_thread(
+            charts.osd_grid,
             TITLES[metric],
             subtitle,
-            rows,
+            picture,
             unit,
             domain,
             theme,
@@ -180,13 +210,13 @@ def register(server: MCPServer, app: App) -> None:
         )
         summary = {
             "chart": "OSDs by host, shaded by " + metric,
-            "by_host": {
-                host: {c.label: num(c.value, 1) if c.value is not None else "down" for c in cells}
-                for host, cells in rows
-            },
+            "by_host": {host: {c.label: _figure(c) for c in cells} for host, cells in rows},
             "median": num(statistics.median(known), 2),
             "flagged": flagged,
             "flag_means": flag_note if flagged else None,
+            "not_drawn": f"{-room} OSDs: the picture has room for {MAX_CELLS}"
+            if room < 0
+            else None,
         }
         return [Image(data=png, format="png"), compact(summary)]
 
@@ -200,7 +230,7 @@ def register(server: MCPServer, app: App) -> None:
             )
         start = basis.usage[0][0]
         levels = basis.levels()
-        full = trend.reaches(levels[-1][2], now, current=basis.used)
+        full = basis.reached(levels[-1][2])
         horizon = now + max(3 * trend.span, 7 * DAY)
         end = min(full + 0.08 * (full - start), horizon) if full else now + 0.15 * (now - start)
         measured = charts.Line("raw used", basis.usage, entity="raw used")
@@ -221,10 +251,11 @@ def register(server: MCPServer, app: App) -> None:
         panel = charts.Panel(
             "raw space used; limits as the fullest OSD reaches them", "bytes", lines, marks
         )
-        png = charts.line_chart(
+        png = await in_thread(
+            charts.line_chart,
             "Capacity",
             f"{fmt_bytes(basis.used)} of {fmt_bytes(basis.total)} used · {growth} · trend from "
-            f"{span(trend.span)} of {basis.source}",
+            f"{fmt_span(trend.span)} of {basis.source}",
             [panel],
             start,
             end,
@@ -240,9 +271,9 @@ def register(server: MCPServer, app: App) -> None:
             "limits_reached": {
                 f"{label} ({100 * ratio:.0f}%)": timeline.fmt_time(when)
                 for label, ratio, level in levels
-                if (when := trend.reaches(level, now, current=basis.used)) is not None
+                if (when := basis.reached(level)) is not None
             },
-            "basis": f"{span(trend.span)} of {basis.source}",
+            "basis": f"{fmt_span(trend.span)} of {basis.source}",
             "notes": basis.notes,
         }
         return [Image(data=png, format="png"), compact(summary)]

@@ -27,6 +27,7 @@ from __future__ import annotations
 import functools
 import json
 import re
+from collections.abc import Sequence
 from typing import Any
 
 REDACTED = "<redacted>"
@@ -96,7 +97,9 @@ _ABOUT_VALUE = frozenset(
     """.split()  # noqa: SIM905
 )
 # A number may well be a password (`password: 12345`); of a "token" it is a count or a time.
-_NUMBER_TOO = re.compile(r"passw|passphrase|secret$|community", re.I)
+_NUMBER_TOO = re.compile(
+    r"passw|passphrase|pwd|community|secret$|(?:secret|access|private|api)[_-]?key$", re.I
+)
 
 
 @functools.lru_cache(maxsize=8192)
@@ -208,7 +211,12 @@ def redact_obj(obj: Any) -> Any:
     """Mask secrets in decoded JSON."""
     if isinstance(obj, dict):
         columns, rows = obj.get("columns"), obj.get("rows")
-        if isinstance(columns, list) and isinstance(rows, list):
+        if (
+            isinstance(columns, list)
+            and isinstance(rows, list)
+            and all(isinstance(column, str) for column in columns)
+            and len(set(columns)) == len(columns)
+        ):
             # A rendered table: judge each row as the record it stands for.
             masked = [
                 list(_record(dict(zip(columns, row, strict=False))).values())
@@ -240,6 +248,8 @@ _SETTING = re.compile(
     r"^(?P<head>(?P<indent>[ \t]*)(?:- +)?(?:export +)?(?P<name>[\w./-]+)"
     r"[ \t]*(?:=|:(?=\s|$))[ \t]*)(?P<value>.*)$"
 )
+# In place of a value: that it follows below, indented ("|", ">-", "|2 # a comment").
+_BLOCK = re.compile(r"(?:[|>][-+0-9]{0,2}\s*)?(?:#.*)?")
 # A name and what separates it from its value, and then the value: looked at only where the name
 # is sensitive, as a value may reach to the end of the text.
 _QUOTED = r"\"(?:[^\"\\]|\\.)*\"?|'[^']*'?"
@@ -372,7 +382,7 @@ def _settings(text: str) -> str:
             out.append(line)
             continue
         value = match["value"].strip()
-        if value in ("", "|", ">", "|-", ">-", "|+", ">+"):
+        if _BLOCK.fullmatch(value):
             below = len(match["indent"])
             out.append(match["head"].rstrip())
         elif value in ("null", "~", "true", "false", "''", '""', REDACTED):
@@ -409,12 +419,21 @@ def redact_words(words: list[str]) -> list[str]:
         if hidden:
             out.append(REDACTED)
             continue
-        out.append(redact_text(word))
-        name = word.split("=", 1)[0].lstrip("-")
+        name, has_value, _ = word.partition("=")
+        plain = name.lstrip("-")
+        sensitive = is_sensitive_name(plain)
+        out.append(f"{name}={REDACTED}" if has_value and sensitive else redact_text(word))
         # The first is a command, `config-key` say.
-        named = len(out) > 1 and is_sensitive_name(name)
-        hidden = "=" not in word and (named or name in _TAKES_SECRETS)
+        named = sensitive and len(out) > 1
+        hidden = not has_value and (named or plain in _TAKES_SECRETS)
     return out
 
 
 _TAKES_SECRETS = frozenset(["registry-login", "ac-user-create", "set-access"])
+
+
+def command_line(step: Sequence[str], *, secrets: bool = False) -> str:
+    """A command as it is shown and put on record. `step` begins with the tool:
+    ['ceph', 'osd', 'unset', 'noout']."""
+    tool, *words = step
+    return " ".join([tool, *(words if secrets else redact_words(words))])

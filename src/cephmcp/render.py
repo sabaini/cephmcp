@@ -14,12 +14,19 @@ from typing import Any
 _UNITS = ("B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB")
 
 
+def sig(value: float, digits: int = 3) -> str:
+    """Significant digits, but nothing before the point is rounded away or
+    written as a power: 0.00123, 12.3, 1500."""
+    text = f"{value:.{digits}g}"
+    return f"{value:.0f}" if "e+" in text else text
+
+
 def fmt_bytes(n: float | int | None) -> str | None:
     """1536 -> '1.5 KiB'. Three significant digits, IEC units."""
     if n is None:
         return None
     n = float(n)
-    if math.isnan(n):
+    if not math.isfinite(n):
         return None
     sign, n = ("-", -n) if n < 0 else ("", n)
     i = 0
@@ -28,7 +35,7 @@ def fmt_bytes(n: float | int | None) -> str | None:
         i += 1
     if i == 0:
         return f"{sign}{int(n)} B"
-    return f"{sign}{n:.3g} {_UNITS[i]}"
+    return f"{sign}{sig(n)} {_UNITS[i]}"
 
 
 def fmt_rate(n: float | int | None) -> str | None:
@@ -49,7 +56,8 @@ def num(x: Any, digits: int = 3) -> Any:
 def pct(part: float | int | None, whole: float | int | None, digits: int = 1) -> float | None:
     if part is None or not whole:
         return None
-    return round(100.0 * float(part) / float(whole), digits)
+    share = 100.0 * float(part) / float(whole)
+    return round(share, digits) if math.isfinite(share) else None
 
 
 def table(
@@ -104,8 +112,19 @@ def compact(obj: Any) -> Any:
     return num(obj)
 
 
+def _finite(obj: Any) -> Any:
+    if isinstance(obj, Mapping):
+        return {key: _finite(value) for key, value in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [_finite(value) for value in obj]
+    return None if isinstance(obj, float) and not math.isfinite(obj) else obj
+
+
 def dumps(obj: Any) -> str:
-    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False, default=str)
+    """As JSON, which has no word for NaN and infinity: they become null."""
+    return json.dumps(
+        _finite(obj), separators=(",", ":"), ensure_ascii=False, default=str, allow_nan=False
+    )
 
 
 def clip(text: str, limit: int) -> str:

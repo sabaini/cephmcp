@@ -4,11 +4,13 @@ disk is drifting away from its peers."""
 from __future__ import annotations
 
 import fnmatch
+import math
 import re
 import statistics
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
+import anyio.to_thread
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
@@ -19,13 +21,16 @@ from ..ceph import gather
 from ..history import RAW_KEEP, ROLLUP_STEP, Store
 from ..http import HttpError
 from ..policy import is_read_only
-from ..render import compact, fmt_bytes, fmt_rate, limited, num, pct, table
+from ..render import compact, fmt_bytes, fmt_rate, limited, num, pct, sig, table
+from ..timeline import fmt_span
 from ..topology import Osd, Topology, build
-from .perf import parse_time
+from .common import window
 
 DAY = 86400.0
 LOG_WINDOW = 10000
 MAX_SHIFTS = 15
+FAR_OFF_DAYS = 3650
+"""Beyond this many days a straight line says nothing about when a limit is reached."""
 SAME_TIME = 300.0
 """Shifts of the same metric within this many seconds count as one event."""
 OutlierMetric = Literal["commit_ms", "apply_ms", "op_w_latency_ms", "op_r_latency_ms", "used_pct"]
@@ -53,34 +58,12 @@ def fmt_value(series: str, value: float | None) -> Any:
     if series.endswith("_bytes"):
         return fmt_bytes(value)
     if series.endswith("_ms") or "_ms_" in series:
-        return f"{value:.3g} ms"
+        return f"{sig(value)} ms"
     if series.endswith("_pct"):
-        return f"{value:.3g}%"
+        return f"{sig(value)}%"
     if series.endswith("_sec"):
-        return f"{value:.3g}/s"
+        return f"{sig(value)}/s"
     return num(float(value), 2)
-
-
-def span(seconds: float) -> str:
-    for unit, size in (("d", DAY), ("h", 3600), ("m", 60)):
-        if seconds >= size:
-            return f"{seconds / size:.3g}{unit}"
-    return f"{seconds:.0f}s"
-
-
-def window(start: str, end: str, now: float) -> tuple[float, float]:
-    t0, t1 = parse_time(start, now), parse_time(end or "now", now)
-    if isinstance(t0, str):
-        t0 = timeline.parse_stamp(t0)
-    if isinstance(t1, str):
-        t1 = timeline.parse_stamp(t1)
-    if t0 is None or t1 is None:
-        raise UsageError(
-            "times must be relative ('-6h', '-2d'), epoch seconds or like 2026-11-11T14:00:00Z"
-        )
-    if t0 >= t1:
-        raise UsageError("the start must be before the end")
-    return float(t0), float(t1)
 
 
 def shift_rule(series: str) -> tuple[float, float] | None:
@@ -98,6 +81,12 @@ def shift_of(series: str, points: list[Point], since: float = 0.0) -> Shift | No
         [(t, v) for t, v, _, _ in points], min_relative=rule[0], min_absolute=rule[1]
     )
     return shift if shift and shift.at >= since else None
+
+
+def shifts_in(series: dict[str, list[Point]], since: float) -> list[tuple[float, str, Shift]]:
+    """(score, series, shift) of those that have one."""
+    found = ((name, shift_of(name, points, since)) for name, points in series.items())
+    return [(shift.score, name, shift) for name, shift in found if shift]
 
 
 def describe_shift(series: str, shift: Shift) -> str:
@@ -161,22 +150,15 @@ async def prometheus_range(
     app: App, base: str, query: str, start: float, end: float
 ) -> list[tuple[float, float]]:
     """One series from a Prometheus server as (time, value) points."""
-    s = app.settings
-    auth = (s.prometheus_username, s.prometheus_password or "") if s.prometheus_username else None
     step = max(60.0, round((end - start) / 500))
-    response = await app.http.request(
-        "POST",
-        base + "/api/v1/query_range",
-        data={"query": query, "start": start, "end": end, "step": step},
-        auth=auth,
+    body = await app.metrics.ask_prometheus(
+        base, "query_range", {"query": query, "start": start, "end": end, "step": step}
     )
-    body = response.json()
-    if body.get("status") != "success":
-        raise UsageError(str(body.get("error", response.status_code)))
     result = (body.get("data") or {}).get("result") or []
     if not result:
         return []
-    return [(float(t), float(v)) for t, v in result[0].get("values") or []]
+    points = [(float(t), float(v)) for t, v in result[0].get("values") or []]
+    return [(t, v) for t, v in points if math.isfinite(v)]
 
 
 @dataclass
@@ -200,6 +182,12 @@ class Capacity:
         if not self.fullest or not self.used or not self.total:
             return 1.0
         return (self.fullest.used_pct / 100) / (self.used / self.total)
+
+    def reached(self, level: float) -> float | None:
+        """When the raw usage gets to `level` if it goes on like this; None if
+        it never does, or not in years."""
+        when = self.trend.reaches(level, self.now, self.used) if self.trend else None
+        return when if when is not None and when - self.now <= FAR_OFF_DAYS * DAY else None
 
     def levels(self) -> list[tuple[str, float, float]]:
         """(limit, its ratio, the raw usage at which the fullest OSD reaches it).
@@ -240,7 +228,7 @@ async def capacity_basis(app: App, days: float) -> Capacity:
             remote = await prometheus_range(
                 app, found.prometheus_url, "ceph_cluster_total_used_raw_bytes", start, now
             )
-        except (HttpError, UsageError, ValueError) as exc:
+        except (HttpError, ValueError) as exc:
             remote = []
             notes.append(f"Prometheus could not be asked for more history: {exc}")
         if remote and (not usage or remote[-1][0] - remote[0][0] > usage[-1][0] - usage[0][0]):
@@ -288,7 +276,9 @@ def register(server: MCPServer, app: App) -> None:
             {
                 "from": timeline.fmt_time(cover.first),
                 "to": timeline.fmt_time(cover.last),
-                "covers": span(cover.last - cover.first) if cover.first and cover.last else None,
+                "covers": fmt_span(cover.last - cover.first)
+                if cover.first and cover.last
+                else None,
                 "samples": cover.samples,
                 "series": cover.series,
                 "recorder": recorder or "not running",
@@ -381,12 +371,11 @@ def register(server: MCPServer, app: App) -> None:
             )
 
         # Shifts: read twice the period, so that a change near its start has a "before".
-        series = await history.call(store.read, "*", start - (end - start), end)
+        # One kind of series after the other, as they may be thousands.
         shifts = []
-        for name, points in series.items():
-            shift = shift_of(name, points, since=start)
-            if shift:
-                shifts.append((shift.score, name, shift))
+        for pattern, _, _ in SHIFT_RULES:
+            series = await history.call(store.read, pattern, start - (end - start), end)
+            shifts += await anyio.to_thread.run_sync(shifts_in, series, start)
         shift_rows = summarize_shifts(shifts)
         cover = await history.call(store.coverage)
         reach = {
@@ -523,7 +512,7 @@ def register(server: MCPServer, app: App) -> None:
             out["truncated"] = f"showing {limit} of {len(found)} series; narrow the pattern"
         step = (end - start) / points
         out["times"] = [timeline.fmt_time(start + i * step) for i in range(points)]
-        out["interval"] = span(step)
+        out["interval"] = fmt_span(step)
         if start < now - RAW_KEEP and step < ROLLUP_STEP:
             out["note"] = "older than two days only hourly averages are kept"
         return out
@@ -560,7 +549,7 @@ def register(server: MCPServer, app: App) -> None:
             }
         }
         if trend is None or trend.span < 600:
-            have = span(usage[-1][0] - usage[0][0]) if len(usage) > 1 else "none"
+            have = fmt_span(usage[-1][0] - usage[0][0]) if len(usage) > 1 else "none"
             out["forecast"] = (
                 f"not enough history for a trend (have {have}; ten minutes is the least, a "
                 "week gives a useful forecast)"
@@ -578,7 +567,7 @@ def register(server: MCPServer, app: App) -> None:
             confidence = "good" if trend.r2 >= 0.6 else "moderate: usage does not follow a line"
         out["basis"] = {
             "source": source,
-            "history": span(trend.span),
+            "history": fmt_span(trend.span),
             "samples": trend.points,
             "confidence": confidence,
         }
@@ -589,19 +578,21 @@ def register(server: MCPServer, app: App) -> None:
             # The fullest OSD reaches a limit first. Assume all OSDs keep
             # growing in the proportion they are filled now.
             skew = basis.skew
-            limits = {}
+            limits: dict[str, Any] = {}
             for label, ratio, level in basis.levels():
-                when = trend.reaches(level, now, current=used)
+                limit = f"{label} ({100 * ratio:.0f}%)"
+                when = basis.reached(level)
                 if when is None:
+                    limits[limit] = "not within ten years at this rate"
                     continue
                 left = (when - now) / DAY
-                limits[f"{label} ({100 * ratio:.0f}%)"] = (
+                limits[limit] = (
                     "already reached"
                     if left <= 0
                     else {
                         "in_days": num(left, 1 if left >= 1 else 2),
                         # Within a week the hour matters; beyond it the day does.
-                        "at": timeline.fmt_time(when)[: 16 if left < 7 else 10],
+                        "at": (timeline.fmt_time(when) or "")[: 16 if left < 7 else 10],
                     }
                 )
             out["limits_reached"] = limits
@@ -617,15 +608,16 @@ def register(server: MCPServer, app: App) -> None:
             pool_trend = fit(points) if len(points) >= 3 else None
             growth = pool_trend.slope * DAY if pool_trend else None
             room = pool.max_avail
+            full_in = room / growth if growth and growth > 0 and room is not None else None
             pools.append(
                 {
                     "pool": pool.name,
                     "stored": fmt_bytes(pool.stored),
                     "room_left": fmt_bytes(room),
                     "growth_per_day": fmt_bytes(growth) if growth is not None else None,
-                    "full_in_days": num(room / growth, 1)
-                    if growth and growth > 0 and room is not None
-                    else None,
+                    "full_in_days": num(full_in, 1)
+                    if full_in is None or full_in <= FAR_OFF_DAYS
+                    else f"over {FAR_OFF_DAYS}",
                 }
             )
         if pools:
@@ -668,7 +660,7 @@ def register(server: MCPServer, app: App) -> None:
         by_osd: dict[int, list[Point]] = {}
         for name, points in recorded.items():
             osd = name.split("/")[1]
-            if osd.isdigit() and int(osd) in topo.osds:
+            if osd.isdecimal() and int(osd) in topo.osds:
                 by_osd[int(osd)] = points
         basis = "recorded history"
         enough = sum(1 for pts in by_osd.values() if len(pts) >= 8)

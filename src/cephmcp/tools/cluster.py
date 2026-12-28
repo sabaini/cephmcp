@@ -223,14 +223,18 @@ def register(server: MCPServer, app: App) -> None:
             for m in (fs or {}).get("mdsmap") or []
         ]
         other = {
-            kind: [
-                {
-                    "name": d["metadata"].get("id", key),
-                    "host": d["metadata"].get("hostname"),
-                    "frontend": d["metadata"].get("frontend_config#0"),
-                }
-                for key, d in daemons.items()
-            ]
+            kind: limited(
+                [
+                    {
+                        "name": d["metadata"].get("id", key),
+                        "host": d["metadata"].get("hostname"),
+                        "frontend": d["metadata"].get("frontend_config#0"),
+                    }
+                    for key, d in daemons.items()
+                ],
+                100,
+                what="daemons",
+            )
             for kind, daemons in service_daemons(services)
         }
         version_table = {

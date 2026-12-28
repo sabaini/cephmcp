@@ -14,20 +14,21 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .render import fmt_bytes, num, pct, table
-from .topology import Osd, Outage, Topology
+from .topology import Outage, Topology
 
 SAFE, CAVEATS, UNSAFE, DATA_LOSS = "safe", "safe, with caveats", "unsafe", "data loss"
 _ORDER = (SAFE, CAVEATS, UNSAFE, DATA_LOSS)
-_SIZE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGTP])(i?B?)?\s*$", re.IGNORECASE)
+_SIZE = re.compile(r"\s*(\d{1,9}(?:\.\d{1,9})?)\s*([KMGTP])(i?B?)?\s*", re.IGNORECASE)
 _POWERS = {"K": 1, "M": 2, "G": 3, "T": 4, "P": 5}
 
 
 def parse_size(text: str) -> int:
     """'4T', '960G', '1.8TiB' -> bytes. Binary units, as Ceph reports sizes."""
-    match = _SIZE.match(text)
-    if not match:
+    match = _SIZE.fullmatch(text)
+    size = int(float(match[1]) * 1024 ** _POWERS[match[2].upper()]) if match else 0
+    if not size:
         raise ValueError(f"{text!r} is not a size; write it like '4T', '960G' or '1.8TiB'")
-    return int(float(match.group(1)) * 1024 ** _POWERS[match.group(2).upper()])
+    return size
 
 
 @dataclass
@@ -185,6 +186,14 @@ def data_section(topo: Topology, outage: Outage, result: Result, *, permanent: b
             f"{inactive} PGs in {pools_with('inactive')} drop below min_size and stop "
             f"serving I/O for the duration{every}.",
         )
+    # Those that serve I/O now are among the ones above.
+    behind = lost - outage.total("cut_off")
+    if behind and not permanent:
+        result.worsen(
+            UNSAFE,
+            f"{behind} PGs in {pools_with('lost')} that don't serve I/O now would have too few "
+            "copies left to recover from while these OSDs are away.",
+        )
     if last:
         result.worsen(
             CAVEATS,
@@ -249,14 +258,28 @@ def services_section(
             out["mgr"] = f"standby {_names(mgrs_here)} stops; the active mgr is elsewhere"
     active_here = [m for m in services.mds if m.get("host") in gone and m.get("state") == "active"]
     if active_here:
+        # One that follows a file system's journal stands by for that one only.
+        theirs = {m.get("fs") for m in active_here}
         spare = [
             m
             for m in services.mds
-            if m.get("host") not in gone and "standby" in str(m.get("state"))
+            if m.get("host") not in gone
+            and (
+                m.get("state") == "standby"
+                or (m.get("state") == "standby-replay" and m.get("fs") in theirs)
+            )
         ]
         names = _names(m["name"] for m in active_here)
-        if spare:
-            out["mds"] = f"active MDS {names} stops; standby {spare[0]['name']} takes over"
+        standbys = _names(m["name"] for m in spare[: len(active_here)])
+        if len(spare) >= len(active_here):
+            out["mds"] = f"active MDS {names} stops; standby {standbys} takes over"
+        elif spare:
+            out["mds"] = f"active MDS {names} stop; there is only standby {standbys} elsewhere"
+            result.worsen(
+                UNSAFE,
+                f"CephFS loses {len(active_here)} metadata servers and has "
+                f"{len(spare)} in reserve: a file system hangs.",
+            )
         else:
             out["mds"] = f"active MDS {names} stops and there is no standby elsewhere"
             result.worsen(UNSAFE, "CephFS loses its metadata server: the file system hangs.")
@@ -285,7 +308,8 @@ def _projection(
     topo: Topology, after: Topology, skip: Collection[int] = ()
 ) -> list[dict[str, Any]]:
     """Per OSD: how full it is, and how full the model expects it to become."""
-    before_bytes, after_bytes = topo.expected_bytes(), after.expected_bytes()
+    sizes = topo.copy_bytes()
+    before_bytes, after_bytes = topo.expected_bytes(sizes), after.expected_bytes(sizes)
     rows = []
     for osd in after.osds.values():
         if osd.id in skip or not osd.in_ or not osd.size:
@@ -388,11 +412,11 @@ def recovery_section(
             )
         section["osds_afterwards"] = _osd_table([r for r in rows if r["delta"] > 0] or rows)
     total = sum(o.size for o in after.osds.values() if o.in_)
-    used = sum(o.used for o in topo.osds.values() if o.in_)
+    left = sum(topo.osds[i].used for i, o in after.osds.items() if o.in_)
     section["raw_capacity"] = (
         f"{fmt_bytes(sum(o.size for o in topo.osds.values() if o.in_))} -> {fmt_bytes(total)}"
     )
-    section["raw_used_pct_afterwards"] = pct(used - held + moving, total)
+    section["raw_used_pct_afterwards"] = pct(left + moving, total)
     result.sections["recovery"] = section
     if any(not r.simple for r in topo.rules.values()):
         result.notes.append(
@@ -408,6 +432,8 @@ def expansion_section(
     rows = _projection(topo, after)
     arriving = sum(max(0.0, r["delta"]) for r in rows)
     onto_new = sum(max(0.0, r["delta"]) for r in rows if r["osd"].id in new_ids)
+    # Copies that had no place before: they come on top, what only moves doesn't.
+    created = max(0.0, sum(r["delta"] for r in rows))
     stored = sum(p.raw_used for p in topo.pools.values())
     before_total = sum(o.size for o in topo.osds.values() if o.in_)
     after_total = sum(o.size for o in after.osds.values() if o.in_)
@@ -428,10 +454,11 @@ def expansion_section(
         else ", ".join(fmt_bytes(s) or "" for s in sizes),
         "on": f"{host} ({'a new host' if is_new_host else 'existing host'})",
         "raw_capacity": f"{fmt_bytes(before_total)} -> {fmt_bytes(after_total)}",
-        "raw_used_pct": f"{pct(used, before_total)} -> {pct(used, after_total)}",
+        "raw_used_pct": f"{pct(used, before_total)} -> {pct(used + created, after_total)}",
         "data_that_moves": fmt_bytes(arriving),
         "share_of_all_data": f"{pct(arriving, stored)}%" if stored else None,
         "onto_the_new_osds": fmt_bytes(onto_new),
+        "of_it_missing_copies": fmt_bytes(created) if created >= 1 else None,
         "fullest_osd": (
             f"osd.{old_worst.id} at {old_worst.used_pct:.0f}% -> "
             f"osd.{new_worst['osd'].id} at {new_worst['after_pct']:.0f}%"
@@ -473,7 +500,3 @@ def expansion_section(
         "Data moves in the background at the pace of backfill; clients keep working. "
         "The figures are estimates from CRUSH weights."
     )
-
-
-def worst(osds: Iterable[Osd]) -> Osd | None:
-    return max((o for o in osds if o.in_ and o.size), key=lambda o: o.used_pct, default=None)

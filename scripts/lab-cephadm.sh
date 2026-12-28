@@ -27,19 +27,24 @@ if ! lxc info "$NAME" >/dev/null 2>&1; then
   log "creating $NAME"
   lxc init -q "$IMAGE" "$NAME" --vm \
     -c limits.cpu="$CPU" -c limits.memory="$MEM" -d root,size="$DISK"
-  for i in $(seq 1 "$OSDS"); do
-    vol="$NAME-osd$i"
-    lxc storage volume show "$POOL" "$vol" >/dev/null 2>&1 ||
-      lxc storage volume create -q "$POOL" "$vol" --type=block size="$OSD_SIZE"
-    lxc config device add -q "$NAME" "osd$i" disk pool="$POOL" source="$vol"
-  done
-  lxc start "$NAME"
 fi
+# Also after a run that was interrupted: what is there already is left alone.
+for i in $(seq 1 "$OSDS"); do
+  vol="$NAME-osd$i"
+  lxc storage volume show "$POOL" "block/$vol" >/dev/null 2>&1 ||
+    lxc storage volume show "$POOL" "$vol" >/dev/null 2>&1 ||
+    lxc storage volume create -q "$POOL" "$vol" --type=block size="$OSD_SIZE"
+  lxc config device get "$NAME" "osd$i" source >/dev/null 2>&1 ||
+    lxc config device add -q "$NAME" "osd$i" disk pool="$POOL" source="$vol"
+done
+[ "$(lxc list -f csv -c s "^$NAME\$")" = RUNNING ] || lxc start "$NAME"
 
+up=
 for _ in $(seq 1 120); do
-  vm true 2>/dev/null && break
+  vm true 2>/dev/null && up=1 && break
   sleep 2
 done
+[ -n "$up" ] || { log "$NAME does not answer, giving up"; exit 1; }
 vm cloud-init status --wait >/dev/null 2>&1 || true
 log "VM ready"
 
@@ -57,9 +62,11 @@ if ! vm test -f /etc/ceph/ceph.conf; then
   # otherwise pull the newest point release, and a newer cluster writes a
   # keyring that an older CLI cannot parse.
   image=${CEPH_IMAGE:-quay.io/ceph/ceph:v$(vm ceph --version | awk '{print $3}')}
+  [ -n "$ip" ] || { log "$NAME has no IPv4 address to bootstrap on"; exit 1; }
   log "bootstrapping $image on $ip"
-  vm sh -c "cephadm --image $image bootstrap --mon-ip $ip --single-host-defaults \
-    --allow-fqdn-hostname >/var/log/lab-bootstrap.log 2>&1" ||
+  # shellcheck disable=SC2016  # $1 and $2 are for the shell in the VM
+  vm sh -c 'cephadm --image "$1" bootstrap --mon-ip "$2" --single-host-defaults \
+    --allow-fqdn-hostname >/var/log/lab-bootstrap.log 2>&1' _ "$image" "$ip" ||
     { vm tail -30 /var/log/lab-bootstrap.log; exit 1; }
 fi
 vm ceph versions
@@ -71,6 +78,8 @@ if [ "$(vm ceph osd ls | wc -l)" -lt "$OSDS" ]; then
     [ "$(vm ceph osd ls | wc -l)" -ge "$OSDS" ] && break
     sleep 10
   done
+  have=$(vm ceph osd ls | wc -l)
+  [ "$have" -ge "$OSDS" ] || { log "only $have of $OSDS OSDs were deployed"; exit 1; }
 fi
 
 # Three OSDs at the default 4 GiB memory target do not fit this VM beside the

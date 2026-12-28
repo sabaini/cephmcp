@@ -5,7 +5,6 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
-import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -31,11 +30,17 @@ from .runner import Runner, run_command
 from .turns import Busy
 
 F = TypeVar("F", bound=Callable[..., Awaitable[Any]])
+MOST_OUTCOME = 300
+"""Characters of a change's outcome that the journal keeps."""
 log = logging.getLogger("cephmcp")
 
 
 class UsageError(Exception):
     """The arguments of a tool call do not make sense. Shown to the model."""
+
+
+EXPECTED = (CephError, HttpError, Denied, UsageError, PatternError, Busy)
+"""Failures that are an answer to the caller, not a bug."""
 
 
 @dataclass
@@ -67,7 +72,7 @@ class App:
         return cls(
             settings=settings,
             ceph=ceph,
-            microceph=MicroCephClient(settings, runner),
+            microceph=MicroCephClient(settings, runner, beside=ceph),
             http=http,
             metrics=metrics,
             policy=Policy(settings, ceph),
@@ -75,6 +80,11 @@ class App:
             recorder=Recorder(settings, ceph, metrics, history, clock),
             clock=clock,
         )
+
+    async def aclose(self) -> None:
+        """Let go of connections and the history file, once nobody uses them."""
+        await self.http.aclose()
+        self.history.close()
 
     async def journal(
         self,
@@ -90,8 +100,8 @@ class App:
     ) -> int | None:
         """Record a change made through this server. Returns its number, or
         None if the journal cannot be written (which must not stop the work).
-        Secrets are kept only where an undo may need them: in the arguments
-        and the commands."""
+        Secrets are kept only where an undo needs them: in its commands. Those
+        in `commands` are lines as command_line() gives them, masked."""
         try:
             store = await self.history.store()
             return await self.history.call(
@@ -99,14 +109,15 @@ class App:
                 self.clock(),
                 tool,
                 self.scrub(summary),
-                dict(arguments or {}),
+                redact_obj(dict(arguments or {})),
                 list(commands),
                 [list(step) for step in undo],
                 client,
-                self.scrub(outcome),
+                # Masked before it is cut: half a key isn't recognised as one.
+                self.scrub(outcome)[:MOST_OUTCOME],
                 undoes,
             )
-        except (CephError, sqlite3.Error, OSError) as exc:
+        except CephError as exc:
             log.warning("change not journaled: %s", exc)
             return None
 
@@ -145,13 +156,14 @@ class App:
             async def wrapper(*args: Any, **kwargs: Any) -> Any:
                 try:
                     result = await fn(*args, **kwargs)
-                except (CephError, HttpError, Denied, UsageError, PatternError, Busy) as exc:
+                except EXPECTED as exc:
                     raise ToolError(self.scrub(str(exc))) from None
+                # A long answer takes seconds to go through: others have their turn meanwhile.
+                render = functools.partial(anyio.to_thread.run_sync, self.render)
                 if isinstance(result, list) and any(isinstance(r, Image) for r in result):
                     # Pictures pass through; what comes with them is rendered as usual.
-                    return [r if isinstance(r, Image) else self.render(r) for r in result]
-                # A long answer takes seconds to go through: others have their turn meanwhile.
-                return await anyio.to_thread.run_sync(self.render, result)
+                    return [r if isinstance(r, Image) else await render(r) for r in result]
+                return await render(result)
 
             description = inspect.cleandoc(fn.__doc__ or "")
             if note:

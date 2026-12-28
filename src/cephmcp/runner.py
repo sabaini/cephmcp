@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 
 import anyio
-from anyio.abc import ByteReceiveStream
+import anyio.to_thread
+from anyio.abc import ByteReceiveStream, ByteSendStream
 
 # Hard caps on captured output. `ceph pg dump` on a large cluster is tens of MB;
 # anything beyond this is not something a tool should hold in memory.
 MAX_STDOUT = 64 * 1024 * 1024
 MAX_STDERR = 256 * 1024
+LARGE = 256 * 1024
+"""Bytes from which on it is worth a thread to work through them."""
 
 
 class CommandError(Exception):
@@ -50,6 +55,24 @@ async def _drain(stream: ByteReceiveStream | None, buf: bytearray, cap: int) -> 
     return truncated
 
 
+async def _feed(stream: ByteSendStream, data: bytes) -> None:
+    """Write all of a command's input. One that ends without reading it says why
+    on stderr, or did not need it."""
+    gone = (anyio.BrokenResourceError, anyio.ClosedResourceError, ConnectionError)
+    try:
+        with contextlib.suppress(*gone):
+            await stream.send(data)
+    finally:
+        with contextlib.suppress(*gone):
+            await stream.aclose()
+
+
+async def _text(data: bytearray) -> str:
+    decode = partial(data.decode, "utf-8", "replace")
+    # Tens of megabytes take a while: others have their turn meanwhile.
+    return decode() if len(data) < LARGE else await anyio.to_thread.run_sync(decode)
+
+
 async def run_command(
     argv: Sequence[str],
     *,
@@ -61,6 +84,8 @@ async def run_command(
     Raises CommandError if the binary is missing or the timeout expires; a
     non-zero exit status is reported through CommandResult.returncode.
     """
+    if not argv:
+        raise CommandError("no command given")
     start = time.monotonic()
     out, err = bytearray(), bytearray()
     cut = [False]
@@ -82,8 +107,7 @@ async def run_command(
                     tg.start_soon(pump_out, process.stdout)
                     tg.start_soon(_drain, process.stderr, err, MAX_STDERR)
                     if input is not None and process.stdin is not None:
-                        await process.stdin.send(input)
-                        await process.stdin.aclose()
+                        await _feed(process.stdin, input)
                 await process.wait()
             returncode = process.returncode
     except TimeoutError:
@@ -92,12 +116,15 @@ async def run_command(
         raise CommandError(f"command not found: {argv[0]}") from None
     except PermissionError:
         raise CommandError(f"permission denied running {argv[0]}") from None
+    except OSError as exc:
+        # No program, too long a command line, too many open files.
+        raise CommandError(f"cannot run {argv[0]}: {exc.strerror or exc}") from None
 
     return CommandResult(
         argv=tuple(argv),
         returncode=-1 if returncode is None else returncode,
-        stdout=out.decode("utf-8", "replace"),
-        stderr=err.decode("utf-8", "replace"),
+        stdout=await _text(out),
+        stderr=await _text(err),
         duration=time.monotonic() - start,
         truncated=cut[0],
     )

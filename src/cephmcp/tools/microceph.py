@@ -16,10 +16,11 @@ from pydantic import Field
 from .. import guard
 from ..app import App
 from ..ceph import CephError, gather
-from ..policy import classify_microceph
-from ..redact import redact_words
-from ..render import compact, fmt_bytes
+from ..redact import command_line
+from ..render import compact, fmt_bytes, limited
 from .raw import check_args
+
+MOST_DISKS = 500
 
 
 def parse_status(text: str) -> list[dict[str, Any]]:
@@ -34,7 +35,7 @@ def parse_status(text: str) -> list[dict[str, Any]]:
             nodes[-1]["services"] = [s.strip() for s in line[9:].split(",") if s.strip()]
         elif nodes and line.startswith("Disks:"):
             count = line[6:].strip()
-            nodes[-1]["disks"] = int(count) if count.isdigit() else count
+            nodes[-1]["disks"] = int(count) if count.isdecimal() else count
     return nodes
 
 
@@ -69,11 +70,11 @@ def register(server: MCPServer, app: App) -> None:
             node.update(roles.get(node["node"], {}))
         out: dict[str, Any] = {"nodes": nodes}
         if isinstance(disks, dict):
-            out["osd_disks"] = [
+            used = [
                 {"osd": d.get("osd"), "node": d.get("location"), "path": d.get("path")}
                 for d in disks.get("ConfiguredDisks") or []
             ]
-            out["available_disks"] = [
+            free = [
                 {
                     "path": d.get("Path"),
                     "model": d.get("Model"),
@@ -84,6 +85,8 @@ def register(server: MCPServer, app: App) -> None:
                 }
                 for d in disks.get("AvailableDisks") or []
             ]
+            out["osd_disks"] = limited(used, MOST_DISKS, what="disks") if used else None
+            out["available_disks"] = limited(free, MOST_DISKS, what="disks") if free else None
         if not nodes:
             out["raw"] = status.stdout.strip()
         return compact(out)
@@ -128,10 +131,9 @@ def register(server: MCPServer, app: App) -> None:
         maintenance mode. Use `disk add` here rather than raw Ceph commands to
         create OSDs, and `enable`/`disable` to place services. Commands act on
         the node the server runs on unless they take --target."""
-        check_args(args)
-        verdict = classify_microceph(args)
-        app.policy.require(verdict.level, f"`microceph {verdict.command}`")
-        command = " ".join(["microceph", *redact_words(args)])
+        check_args(args, "microceph")
+        verdict = app.policy.check_microceph(args)
+        command = command_line(["microceph", *args])
         client = guard.client_name(ctx)
         try:
             result = await microceph.run(args, timeout=timeout, asked=True)
@@ -141,7 +143,7 @@ def register(server: MCPServer, app: App) -> None:
                     "microceph_command",
                     command[:200],
                     commands=[command],
-                    outcome=f"failed: {str(exc)[:300]}",
+                    outcome=f"failed: {exc}",
                     client=client,
                 )
             raise

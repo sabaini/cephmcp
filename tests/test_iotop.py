@@ -182,6 +182,35 @@ class TestTool:
             out = await h.call("io_top", seconds=2)
         assert "clients" not in out and "pools" in out and "rbd_images" in out
         assert any("may not query the OSDs" in n for n in out["notes"])
+        assert not any("idle" in n for n in out["notes"])
+        asked = [c for c in cli.calls if c.endswith("dump_ops_in_flight")]
+        assert len(asked) == 6, "the answer is the same in every look"
+
+    async def test_osds_that_do_not_answer(self, harness: Any, cli: FakeCli) -> None:
+        """They aren't waited for again and again, and what is missing is told."""
+        busy(cli)
+        for osd in (2, 3):
+            cli.fail(f"tell osd.{osd} dump_ops_in_flight", "Error ETIMEDOUT: timed out", 110)
+        async with harness() as h:
+            out = await h.call("io_top", seconds=6)
+        assert "clients" in out
+        (note,) = (n for n in out["notes"] if "did not tell" in n)
+        assert note.startswith("2 OSDs did not tell") and "osd.2: " in note
+        for osd, times in ((1, 3), (2, 1), (3, 1)):
+            assert cli.calls.count(f"tell osd.{osd} dump_ops_in_flight") == times
+
+    async def test_silence_is_not_idleness(self, harness: Any, cli: FakeCli) -> None:
+        busy(cli)
+        for osd in range(1, 7):
+            cli.fail(f"tell osd.{osd} dump_ops_in_flight", "Error ETIMEDOUT: timed out", 110)
+        async with harness() as h:
+            out = await h.call("io_top", seconds=2)
+            assert not any("idle" in n for n in out["notes"])
+            assert any("6 OSDs did not tell" in n for n in out["notes"])
+            cli.fail("osd dump", "Error ETIMEDOUT: timed out", 110)
+            unlisted = await h.call("io_top", seconds=2)
+        assert any("could not be listed" in n for n in unlisted["notes"])
+        assert not any("idle" in n for n in unlisted["notes"])
 
     async def test_gateway_request_rates(
         self, harness: Any, cli: FakeCli, net: Any, clock: Any

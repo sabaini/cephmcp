@@ -196,6 +196,31 @@ def test_text(text: str) -> None:
         assert "bob" in masked
 
 
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJib2IifQ.c2lnbmF0dXJl",
+        "$2b$12$" + "abcdefghijk" * 5,
+        "$6$salt$" + "./Ab09" * 14,
+        "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$" + "aGFzaA" * 7,
+        "AQ" + "B" * 36 + "==",
+    ],
+)
+def test_a_shape_is_enough(secret: str) -> None:
+    """With no name near it that would give it away."""
+    assert redact_text(f"bob has {secret} now") == f"bob has {REDACTED} now"
+    assert redact_obj({"x": [secret]}) == {"x": [REDACTED]}
+
+
+def test_numbers() -> None:
+    """A password may be one; most numbers beside such a word are counts and times."""
+    assert redact_obj({"password": 12345, "client_secret": 7}) == {
+        "password": REDACTED, "client_secret": REDACTED,
+    }  # fmt: skip
+    counts = {"token": 5, "max_key": 3, "secrets": 2, "token_uses": 9}
+    assert redact_obj(counts) == counts
+
+
 def test_command_lines() -> None:
     for words, shown in (
         (["config-key", "set", "mgr/x/secret", SECRET], "config-key set mgr/x/secret"),
@@ -261,8 +286,6 @@ class TestTools:
 
         cli.responses[command] = answer
         advertise(cli, "dashboard ac-user-show [<username>]")
-        if command == "config get mgr":
-            cli.set_json(command, data)
         async with harness() as h:
             failed, text = await h.raw("ceph_command", args=command.split(), format=format)
             assert not failed and SECRET not in text and REDACTED in text
@@ -279,10 +302,45 @@ class TestTools:
         cli.responses["config get osd osd_memory_target"] = "4294967296\n"
         async with harness() as h:
             args = ["config", "get", "osd", "osd_memory_target"]
-            assert await h.call("ceph_command", args=args) == 4294967296 or "4294967296"
+            assert await h.call("ceph_command", args=args) == 4294967296
             for name in ("rgw_opa_token", "mgr/x/snmp_community"):
                 refused = await h.error("ceph_command", args=["config", "get", "mgr", name])
                 assert "--allow-secrets" in refused
+
+    async def test_config_get(self, harness: Make, cli: FakeCli) -> None:
+        option = "rgw_keystone_admin_password"
+        cli.responses[f"config get client.rgw {option}"] = f"{SECRET} {SECRET}\n"
+        cli.set_json("config get client.rgw", {option: {"value": SECRET, "section": "client"}})
+        cli.set_json("config show client.rgw", [{"name": option, "value": SECRET, "source": "mon"}])
+        cli.set_json("config dump", [{"section": "client", "name": option, "value": SECRET}])
+        ways: list[dict[str, Any]] = [
+            {"who": "client.rgw", "option": option},
+            {"who": "client.rgw"},
+            {"who": "client.rgw", "running": True},
+            {"who": "client.rgw", "option": option, "running": True},
+            {},
+        ]
+        async with harness() as h:
+            for arguments in ways:
+                failed, text = await h.raw("config_get", **arguments)
+                assert not failed and SECRET not in text and REDACTED in text, arguments
+        async with harness(allow_secrets=True) as h:
+            for arguments in ways:
+                assert SECRET in (await h.raw("config_get", **arguments))[1], arguments
+
+    async def test_microceph(self, harness: Make, cli: FakeCli) -> None:
+        cli.microceph["cluster config list"] = f"0  rgw_opa_token  {SECRET}\n1  cluster_network  x"
+        change = f"cluster config set rgw_opa_token {SECRET}"
+        cli.microceph[change] = ""
+        async with harness(mode="admin", microceph_cmd=("microceph",)) as h:
+            listed = await h.raw("microceph_command", args=["cluster", "config", "list"])
+            assert SECRET not in listed[1] and "cluster_network  x" in listed[1]
+            await h.call("microceph_command", args=change.split())
+            cli.failures[change] = (1, f"Error: bad value {SECRET} for rgw_opa_token={SECRET}", "")
+            await h.error("microceph_command", args=change.split())
+            for number in (1, 2):
+                text = (await h.raw("change_log", change_id=number))[1]
+                assert "cluster config set rgw_opa_token <redacted>" in text
 
     async def test_errors_and_the_journal(self, harness: Make, cli: FakeCli) -> None:
         command = ["config-key", "set", "mgr/x/password", SECRET]

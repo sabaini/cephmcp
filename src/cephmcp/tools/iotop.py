@@ -21,9 +21,11 @@ from pydantic import Field
 from ..app import App
 from ..ceph import CephError, gather
 from ..metrics import Collection, rates
-from ..render import compact, fmt_rate, num, pct, table
+from ..render import compact, fmt_rate, limited, num, pct, table
 
 MAX_SAMPLED_OSDS = 24
+LOOK = 5.0
+"""Seconds an OSD has to say what it works on."""
 RBD_STATS = ("write_ops", "read_ops", "write_bytes", "read_bytes", "write_latency", "read_latency")
 
 # osd_op(client.20211.0:10452 2.0 2:02a97620:::rbd_data.4e7b98d26791.0000000000000117:head
@@ -269,7 +271,7 @@ def register(server: MCPServer, app: App) -> None:
         found = await app.metrics.discover()
         before: Collection | None = None
         if found.sources:
-            before = await app.metrics.collect()
+            before = await app.metrics.collect(fresh=True)
             if "ceph_rgw_req" not in before.metrics:
                 before = None
 
@@ -280,22 +282,27 @@ def register(server: MCPServer, app: App) -> None:
         up = sorted(o["osd"] for o in dump.get("osds") or [] if o.get("up"))
         rounds = max(2, min(6, int(seconds // 2)))
         dumps: list[dict[str, Any] | None] = []
-        denied = False
+        failed: dict[int, str] = {}
+
+        async def in_flight(osd: int) -> None:
+            try:
+                dumps.append(
+                    await ceph.json(["tell", f"osd.{osd}", "dump_ops_in_flight"], timeout=LOOK)
+                )
+            except CephError as exc:
+                failed[osd] = str(exc)
+
         offset = 0
         started = app.clock()
         for i in range(rounds):
-            chosen = [up[(offset + k) % len(up)] for k in range(min(len(up), MAX_SAMPLED_OSDS))]
-            offset += len(chosen)
-
-            async def in_flight(osd: int) -> dict[str, Any] | None:
-                nonlocal denied
-                try:
-                    return await ceph.json(["tell", f"osd.{osd}", "dump_ops_in_flight"])
-                except CephError as exc:
-                    denied = denied or "EACCES" in str(exc)
-                    return None
-
-            dumps.extend(await gather(*[lambda o=o: in_flight(o) for o in chosen]))
+            # One that gave no answer isn't asked again: each time could take as long.
+            asking = [o for o in up if o not in failed]
+            if not dumps and any("EACCES" in why for why in failed.values()):
+                asking = []  # It would be the same at the others.
+            count = min(len(asking), MAX_SAMPLED_OSDS)
+            chosen = [asking[(offset + k) % len(asking)] for k in range(count)]
+            offset += count
+            await gather(*[lambda o=o: in_flight(o) for o in chosen])
             if i < rounds - 1:
                 # Looks are spread over the period; asking the OSDs takes time too.
                 await sleep(max(0.0, started + (i + 1) * seconds / rounds - app.clock()))
@@ -344,12 +351,12 @@ def register(server: MCPServer, app: App) -> None:
             else None,
         }
         by_pool = pool_rows(pool_stats)
-        out["pools"] = table(by_pool[:limit]) if by_pool else None
+        out["pools"] = limited(by_pool, limit, what="pools") if by_pool else None
 
         if has_rbd:
             images = rbd_rows(await ceph.try_json(["rbd", "perf", "image", "stats"]))
             if images:
-                out["rbd_images"] = table(images[:limit])
+                out["rbd_images"] = limited(images, limit, what="images")
             elif rbd_first is None:
                 notes.append("RBD image statistics are not available (mgr rbd_support module).")
             elif any(r["pool"] and r.get("share_pct") for r in by_pool):
@@ -366,15 +373,21 @@ def register(server: MCPServer, app: App) -> None:
             )
             if len(clients) > limit:
                 out["clients"]["more"] = f"{len(clients) - limit} more clients with smaller shares"
-        elif denied:
+        elif dumps:
+            notes.append(
+                f"No client operation was in flight in {rounds} looks at the OSDs ({seen} "
+                "operations of other kinds): the cluster is idle or nearly so."
+            )
+        if any("EACCES" in why for why in failed.values()) and not dumps:
             notes.append(
                 "Clients cannot be told apart: the server's Ceph identity may not query the "
                 "OSDs (that needs osd 'allow *')."
             )
-        elif up:
+        elif failed:
+            first = min(failed)
             notes.append(
-                f"No client operation was in flight in {rounds} looks at the OSDs ({seen} "
-                "operations of other kinds): the cluster is idle or nearly so."
+                f"{len(failed)} OSDs did not tell what they work on, so whose operations they "
+                f"hold up is not in here. osd.{first}: {failed[first]}"
             )
 
         active = [
@@ -387,7 +400,7 @@ def register(server: MCPServer, app: App) -> None:
                 fs_rows.extend(cephfs_rows(sessions, mds))
             fs_rows.sort(key=lambda r: -(r["requests_load"] or 0))
             if fs_rows:
-                out["cephfs_clients"] = table(fs_rows[:limit])
+                out["cephfs_clients"] = limited(fs_rows, limit, what="sessions")
                 out["cephfs_clients"]["note"] = (
                     "requests_load is the MDS's moving average of metadata requests per second"
                 )
@@ -396,7 +409,7 @@ def register(server: MCPServer, app: App) -> None:
             after = await app.metrics.collect(fresh=True)
             gateways = rgw_rows(before, after)
             if any(r["requests_s"] for r in gateways):
-                out["gateways"] = table(gateways[:limit])
+                out["gateways"] = limited(gateways, limit, what="gateways")
             elif gateways and after.time - before.time <= found.mgr_scrape_interval:
                 notes.append(
                     "RGW request rates need a longer look on this cluster: its metrics "

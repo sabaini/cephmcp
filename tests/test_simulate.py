@@ -32,7 +32,7 @@ class TestSizes:
         assert whatif.parse_size("960G") == 960 * GIB
         assert whatif.parse_size("1.5TiB") == int(1.5 * 2**40)
         assert whatif.parse_size(" 500 gb ") == 500 * GIB
-        for bad in ("4", "big", "4X", "-1T", ""):
+        for bad in ("4", "big", "4X", "-1T", "", "0T", "0.0000001K", "9" * 400 + "T"):
             with pytest.raises(ValueError, match="is not a size"):
                 whatif.parse_size(bad)
 
@@ -89,6 +89,21 @@ class TestData:
         assert self.outcome(topo, peering, {0, 2}, permanent=False).verdict == UNSAFE
         assert result.notes == ["1 PGs are not active right now, independent of this."]
 
+    def test_pgs_that_dont_serve_io_can_still_be_lost(self) -> None:
+        """Down to one copy already: that one goes too, and with it any recovery."""
+        topo = three_by_two()
+        pgs = synth.pgs(1, [[0, 2, 4]]) + synth.pgs(1, [[1]], state="undersized+degraded+peered")
+        result = self.outcome(topo, pgs, {1}, permanent=False)
+        assert result.verdict == UNSAFE
+        assert (
+            "1 PGs in rbd that don't serve I/O now would have too few copies" in (result.reasons[0])
+        )
+
+    @pytest.mark.parametrize("state", ["active+clean+scrubbing+deep", "active+clean+snaptrim"])
+    def test_a_busy_pg_is_a_healthy_one(self, state: str) -> None:
+        result = self.outcome(three_by_two(), synth.pgs(1, [[0, 2, 4]], state=state), {0}, False)
+        assert result.verdict == SAFE and result.notes == []
+
 
 class TestServices:
     services = Services(
@@ -140,6 +155,37 @@ class TestServices:
             "No mgr remains: metrics, dashboard, orchestrator and balancer stop (client "
             "I/O continues).",
         ]
+
+    @pytest.mark.parametrize(
+        ("others", "verdict", "text"),
+        [
+            # Two actives go, and there is one to take over.
+            ([("standby", None, "c")], UNSAFE, "m1, m2 stop; there is only standby s0 elsewhere"),
+            ([("standby", None, "c")] * 2, SAFE, "standby s0, s1 takes over"),
+            # Following the journal of `one` it can't stand in for `two`.
+            (
+                [("standby-replay", "one", "c"), ("standby-replay", "x", "c")],
+                UNSAFE,
+                "only standby s0",
+            ),
+            ([("standby-replay", "one", "c"), ("standby", None, "c")], SAFE, "takes over"),
+            ([("standby", None, "a")] * 2, UNSAFE, "there is no standby elsewhere"),
+        ],
+    )
+    def test_enough_metadata_servers(
+        self, others: list[tuple[str, str | None, str]], verdict: str, text: str
+    ) -> None:
+        mds: list[dict[str, Any]] = [
+            {"name": f"m{n}", "state": "active", "fs": fs, "host": "a"}
+            for n, fs in ((1, "one"), (2, "two"))
+        ]
+        mds += [
+            {"name": f"s{n}", "state": state, "fs": fs, "host": host}
+            for n, (state, fs, host) in enumerate(others)
+        ]
+        result = self.outcome(["a"], Services(mds=mds))
+        assert result.verdict == verdict
+        assert text in result.sections["services"]["mds"]
 
     def test_uninvolved_host(self) -> None:
         assert "services" not in self.outcome(["elsewhere"]).sections
@@ -197,6 +243,23 @@ class TestRecovery:
         assert result.verdict == UNSAFE
         assert "strict (2 of 3 hosts left, min_size 3)" in result.reasons[0]
 
+    def test_an_osd_that_is_out_already(self) -> None:
+        """It holds nothing any more: what it had is counted in the others."""
+        hosts = synth.three_hosts(per_host=3)
+        hosts["a"][0].update(reweight=0, used=0, up=False)
+        topo = synth.topology(hosts, [synth.pool(1, "rbd", used=60)])
+        section = self.outcome(topo, {0}).sections["recovery"]
+        assert section["data_to_recreate"] == "0 B"
+        assert section["raw_capacity"] == "800 GiB -> 800 GiB"
+        assert section["raw_used_pct_afterwards"] == 10
+
+    def test_a_pool_that_cannot_place_all_its_copies(self) -> None:
+        """Three of four copies exist, so each is a third of what is stored."""
+        topo = synth.topology(synth.three_hosts(), [synth.pool(1, "r4", size=4, used=60)])
+        assert topo.copy_bytes() == {1: 20 * GIB}
+        section = self.outcome(topo, {0}).sections["recovery"]
+        assert section["data_to_recreate"] == "10 GiB"
+
 
 class TestExpansion:
     def test_new_host(self) -> None:
@@ -241,6 +304,14 @@ class TestExpansion:
         result = whatif.Result("x")
         whatif.expansion_section(topo, "d", [100 * GIB], None, result)
         assert any("wide (3 -> 4 of 4 copies)" in n for n in result.notes)
+
+    def test_copies_that_had_no_place_come_on_top(self) -> None:
+        topo = synth.topology(synth.three_hosts(), [synth.pool(1, "r4", size=4, used=60)])
+        result = whatif.Result("x")
+        whatif.expansion_section(topo, "d", [100 * GIB, 100 * GIB], None, result)
+        grow = result.sections["expansion"]
+        assert grow["of_it_missing_copies"] == grow["onto_the_new_osds"] == "20 GiB"
+        assert grow["raw_used_pct"] == "10.0 -> 10.0"
 
 
 OK_56 = {"ok_to_stop": True, "osds": [5, 6], "num_ok_pgs": 161, "num_not_ok_pgs": 0}
@@ -310,6 +381,27 @@ class TestTool:
             "(2 PGs are or would become offline)"
         ]
 
+    @pytest.mark.parametrize("output", ["", "not json", "{}", '{"osds": [1]}'])
+    async def test_no_answer_of_ceph_is_no_yes(self, harness: Any, cli: Any, output: str) -> None:
+        cli.use("microceph")
+        cli.fail("osd ok-to-stop 1", "Error EINVAL: invalid command", 22, output)
+        async with harness() as h:
+            out = await h.call("simulate", scenario="reboot", osds=[1])
+        assert out["verdict"] == "unsafe" and out["ceph_agrees"]["osd ok-to-stop"] == "no"
+        assert out["reasons"] == ["`ceph osd ok-to-stop` refuses: Error EINVAL: invalid command"]
+
+    async def test_a_host_and_osds_elsewhere(self, harness: Any, cli: Any) -> None:
+        cli.use("microceph")
+        cli.set_json("osd ok-to-stop 1 5 6", {**OK_56, "osds": [1, 5, 6]})
+        cli.responses["mon ok-to-stop cephmcp-3"] = ""
+        pgs = cli.load("pg dump pgs_brief")
+        for pg in pgs["pg_stats"]:
+            pg["acting"] = [2, 3, 4, 5]
+        cli.set_json("pg dump pgs_brief", pgs)
+        async with harness() as h:
+            out = await h.call("simulate", scenario="reboot", hosts=["cephmcp-3"], osds=[1, 5])
+        assert "(`ceph osd set-group noout cephmcp-3 osd.1`)" in out["how"]
+
     async def test_single_host_cluster_cannot_be_rebooted(self, harness: Any, cli: Any) -> None:
         cli.use("cephadm")
         cli.fail("osd ok-to-stop 0 1 2", "Error EBUSY: unsafe", 16, '{"ok_to_stop": false}')
@@ -374,6 +466,19 @@ class TestTool:
         assert grow["on"] == "cephmcp-4 (a new host)" and grow["adds"] == "2 x 8 GiB"
         assert grow["raw_capacity"] == "48 GiB -> 64 GiB"
         assert grow["share_of_all_data"] == "25.0%"
+        assert sorted(cli.calls) == ["df detail", "osd crush rule dump", "osd df tree", "osd dump"]
+
+    async def test_add_checks_what_it_was_given_first(self, harness: Any, cli: Any) -> None:
+        cases = {
+            "takes add_host, add_count and add_size": {"hosts": ["a"], "add_host": "d"},
+            "needs add_host and add_size": {"add_host": "d"},
+            "is not a size": {"add_host": "d", "add_size": "0T"},
+            "is not a valid device class": {"add_host": "d", "add_size": "4T", "add_class": "-x"},
+        }
+        async with harness() as h:
+            for message, arguments in cases.items():
+                assert message in await h.error("simulate", scenario="add", **arguments)
+        assert cli.calls == []
 
     @pytest.mark.parametrize(
         "command",

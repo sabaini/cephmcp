@@ -39,7 +39,7 @@ metrics:           mgr-prometheus http://10.0.0.5:9283/metrics - 99 metrics, 333
 prometheus server: http://10.0.0.5:9095
 history:           /root/.local/state/cephmcp, recording on
 charts:            available
-tools (28):        cluster_status, health_detail, ...
+tools (29):        cluster_status, health_detail, ...
 ```
 
 Then point an MCP client at it. The server speaks MCP on stdin/stdout, so the
@@ -232,9 +232,10 @@ run (`--approval`):
 
 - `auto` (default): where the client can put a question to its user (MCP
   elicitation), the operator is shown the assessment, the OSDs affected and
-  the commands, and answers yes or no. Where it cannot, the tool returns its
-  plan with a confirmation code and applies it only when called again with
-  that code.
+  the commands, and answers yes or no. Where it cannot, `maintenance_enter`
+  returns its plan with a confirmation code and applies it only when called
+  again with that code, which is good once and for half an hour; `pool_delete`
+  takes the pool's name a second time as the confirmation, without a plan.
 - `required`: a person approves, or the operation is refused.
 - `off`: nobody is asked (for unattended use).
 
@@ -319,7 +320,8 @@ So that a simple question always gets its answer:
   character or a set but no group, and only a few times: `bluestore.*commit` and
   `ceph_pg_(degraded|undersized)` work, `(\w+\s?)*` is refused. Python can't be
   interrupted while it tries one, and such a pattern may take it years.
-- An answer of Prometheus with more than 32 MiB is given up on.
+- An answer of Prometheus with more than 32 MiB is given up on, and so is an
+  endpoint that isn't done after four times `CEPHMCP_HTTP_TIMEOUT`.
 
 Clients are told apart by their address and the name they give. This keeps them from
 getting in each other's way. It doesn't stop one that means harm: for that, let only
@@ -368,8 +370,10 @@ In a test cluster of three hosts:
 | The disk of osd.9 slowed down | 52 of 56 slow writes waited for osd.9, though most had gone to others |
 | One host losing 2% of its packets | 189 of 198 were late on the way; that host was at an end of all 97 whose ends are known |
 
-The helper is looked for on port 9942 of every host with an OSD or a monitor;
-`--osd-helper-port` and `--osd-helper-url` say otherwise.
+The helper is looked for on port 9942 of every host with an OSD, unless
+`--no-discover` is given; `--osd-helper-port` and `--osd-helper-url` say otherwise.
+The clocks of the hosts have to agree to a few seconds, or a write can't be
+compared with its copies: `slow_ops` says so if they don't.
 
 ## Metrics
 
@@ -455,13 +459,18 @@ CEPHMCP_AUTH_TOKEN=$(openssl rand -hex 24) \
 
 Clients send `Authorization: Bearer <token>` to `https://host:8000/mcp`. The
 server refuses to listen on a non-loopback address without a token unless
-`--allow-unauthenticated` is given.
+`--allow-unauthenticated` is given. On a loopback address it answers only requests
+that name it as `localhost` or by that address, so that no web page can send it any.
 
 ## Configuration
 
-The permission, cluster access, metrics and history options can also be set
-through the environment: `--ceph-cmd` is `CEPHMCP_CEPH_CMD`. See
-`cephmcp --help` for the full list.
+The permission, cluster access, metrics, history and output options can also be
+set through the environment: `--ceph-cmd` is `CEPHMCP_CEPH_CMD`. A few are named
+otherwise there: `CEPHMCP_DISCOVER_EXPORTERS=no` is `--no-discover`,
+`CEPHMCP_TLS_VERIFY=no` is `--insecure-tls`, `CEPHMCP_RECORD=no` is `--no-record`,
+and `CEPHMCP_CEPH_EXPORTER_URLS` and `CEPHMCP_OSD_HELPER_URLS` take several
+addresses, separated by commas. A flag counts more than a variable; a
+`CEPHMCP_` variable that means nothing is reported on stderr.
 
 | Flag | Default | |
 | --- | --- | --- |
@@ -473,7 +482,8 @@ through the environment: `--ceph-cmd` is `CEPHMCP_CEPH_CMD`. See
 | `--ceph-conf`, `--ceph-keyring`, `--ceph-name` | Ceph's defaults | client configuration |
 | `--command-timeout` | 30 | seconds per command |
 | `--mgr-prometheus-url`, `--ceph-exporter-url`, `--prometheus-url` | discover | metric endpoints |
-| `--no-discover` | | use only the endpoints given explicitly |
+| `--ceph-exporter-port` | 9926 | where `ceph-exporter` is looked for without an orchestrator |
+| `--no-discover` | | use only the endpoints given explicitly, for metrics and for `slow_ops` |
 | `--osd-helper-port`, `--osd-helper-url` | 9942, every host | the helpers that `slow_ops` reads |
 | `--insecure-tls` | | do not verify certificates of metric endpoints |
 | `--state-dir` | `~/.local/state/cephmcp` | history and change journal |
@@ -483,6 +493,16 @@ through the environment: `--ceph-cmd` is `CEPHMCP_CEPH_CMD`. See
 | `--max-output-chars` | 40000 | longest result a tool may return |
 | `--transport`, `--host`, `--port` | `stdio` | `http` serves on `127.0.0.1:8000` |
 | `--auth-token`, `--tls-cert`, `--tls-key` | | HTTP only |
+| `--log-level` | `WARNING` | what is logged on stderr |
+
+Only in the environment:
+
+| Variable | Default | |
+| --- | --- | --- |
+| `CEPHMCP_CONNECT_TIMEOUT` | 10 | seconds that `ceph` may take to connect |
+| `CEPHMCP_HTTP_TIMEOUT` | 10 | seconds that a metric endpoint may keep silent |
+| `CEPHMCP_PROMETHEUS_USERNAME`, `CEPHMCP_PROMETHEUS_PASSWORD` | | login at the Prometheus server |
+| `CEPHMCP_HISTORY_MAX_OSDS` | 500 | beyond this many OSDs, history has no series for each of them |
 
 ## Why not a mgr module
 

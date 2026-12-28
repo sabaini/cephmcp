@@ -20,6 +20,7 @@ class Situation:
     admin: bool = False
     destructive: bool = False
     microceph: bool = False
+    charts: bool = False
 
     @property
     def changes(self) -> str:
@@ -111,7 +112,7 @@ Find out why this Ceph cluster is slow, and where.{about}
      subops" points at another OSD or the network; long commit or kv times
      point at this disk.
    - Everything is slow: io_top shows which pools, images and clients produce
-     the load. Compare with yesterday using history_query series='cluster.*'.
+     the load. Compare with yesterday using history_query series='cluster/*'.
    - Recovery is running: cluster_status for its progress; it ends on its own.
      If clients suffer, osd_mclock_profile=high_client_ops shifts priority.
 3. what_changed: when did latency start to rise, and what happened then?
@@ -144,6 +145,11 @@ def _pre_maintenance(s: Situation, host: str) -> str:
             "wait until its OSDs are up, clear the flag with\n"
             f"   `ceph osd unset-group noout {target}`, and watch recovery finish."
         )
+        if s.microceph:
+            leave += (
+                f"\n   (MicroCeph: `microceph cluster maintenance exit {target}` starts its"
+                "\n   daemons and clears the flag.)"
+            )
     return f"""\
 Prepare host {target} for maintenance (reboot, hardware or OS work) without
 disturbing the cluster's clients.
@@ -175,7 +181,7 @@ Write a post-incident report for this Ceph cluster, covering {window} until now.
    configuration changes, crashes, and shifts in the recorded metrics.
 2. Fill gaps: cluster_log (channel 'cluster' and 'audit') around the key
    moments, crash_list for backtraces, history_query for the metrics that
-   moved (latency, client I/O, degraded PGs), chart for a picture of them.
+   moved (latency, client I/O, degraded PGs){", chart for a picture of them" if s.charts else ""}.
 3. cluster_status and cluster_review for the state now: is it fully recovered,
    and is the weakness that allowed the incident still there?
 
@@ -275,6 +281,7 @@ def _replace_osd(s: Situation, osd: str) -> str:
             f"   `ceph osd purge {target} --yes-i-really-mean-it`, swap the disk and create\n"
             "   the OSD again."
         )
+    out = f"osd_set osd={target} action='out'" if s.admin else f"`ceph osd out {target}`"
     permission = "Removing an OSD is destructive"
     if not s.destructive:
         permission += " and not permitted by this server: give the commands to the operator"
@@ -295,8 +302,8 @@ Replace the disk behind osd.{target} without putting data at risk.
    other OSDs have room for it, and whether redundancy can be restored at all.
    If not, the replacement disk must go in before the old one is removed.
 3. If the OSD still runs, mark it out and let the data move away while it can
-   still serve as a source: osd_set action='out'. Watch cluster_status until all
-   PGs are active+clean again.
+   still serve as a source: {out}. Watch cluster_status
+   until all PGs are active+clean again.
 4. ceph_command ['osd', 'safe-to-destroy', '{target}'] must agree before the
    OSD is removed.
 5. Remove and replace: {remove}

@@ -12,16 +12,18 @@ from ..app import App, UsageError
 from ..runbooks import BY_NAME, RUNBOOKS, Runbook, Situation
 
 
-def situation(app: App) -> Situation:
+def situation(app: App, charts: bool) -> Situation:
     return Situation(
         admin=app.settings.admin,
         destructive=app.settings.destructive,
         microceph=app.microceph.available,
+        charts=charts,
     )
 
 
-def register(server: MCPServer, app: App) -> None:
-    where = situation(app)
+def register(server: MCPServer, app: App, charts: bool) -> None:
+    """`charts`: whether the chart tool is offered."""
+    where = situation(app, charts)
 
     def prompt_for(runbook: Runbook) -> Prompt:
         def render(**arguments: Any) -> str:

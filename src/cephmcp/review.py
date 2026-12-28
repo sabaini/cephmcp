@@ -33,6 +33,9 @@ DATA, AVAILABILITY, CAPACITY, PERFORMANCE, OPERATIONS, CONFIG = (
 )
 
 
+_DAEMONS = ("mon", "mgr", "osd", "mds", "client")
+
+
 @dataclass
 class Finding:
     severity: str
@@ -60,7 +63,8 @@ class Inputs:
     topology: Topology
     status: Mapping[str, Any] = field(default_factory=dict)
     health: Mapping[str, Any] = field(default_factory=dict)
-    config: list[Mapping[str, Any]] = field(default_factory=list)
+    config: list[Mapping[str, Any]] | None = field(default_factory=list)
+    """What the configuration database holds; None if it could not be read."""
     versions: Mapping[str, Any] = field(default_factory=dict)
     osd_metadata: list[Mapping[str, Any]] = field(default_factory=list)
     mon_metadata: list[Mapping[str, Any]] = field(default_factory=list)
@@ -71,15 +75,21 @@ class Inputs:
     fs: Mapping[str, Any] = field(default_factory=dict)
     osd_memory_target: int = DEFAULT_OSD_MEMORY_TARGET
 
-    def option(self, name: str, sections: Iterable[str] = ("global", "mon", "osd", "mgr")) -> Any:
-        """The value of an option in the configuration database, if it is set
-        for one of the sections (not for a single daemon or a mask)."""
-        wanted = set(sections)
-        for entry in self.config:
-            unmasked = not entry.get("mask")
-            if unmasked and entry.get("name") == name and entry.get("section") in wanted:
-                return entry.get("value")
-        return None
+    def options(self, name: str) -> dict[str, str]:
+        """Section -> value, where an option is set in the configuration database
+        for all daemons or for a type of them (not for a single one or a mask)."""
+        return {
+            str(entry.get("section")): str(entry.get("value") or "").strip()
+            for entry in self.config or []
+            if entry.get("name") == name and not entry.get("mask")
+            if entry.get("section") in ("global", *_DAEMONS)
+        }
+
+    def option(self, name: str, daemon: str) -> tuple[str, str] | None:
+        """The value that holds for a type of daemon and the section it is set
+        in: what is set for the type counts, not what is set for all."""
+        found = self.options(name)
+        return next(((found[s], s) for s in (daemon, "global") if s in found), None)
 
 
 def _names(items: Iterable[Any], limit: int = 8) -> str:
@@ -194,16 +204,35 @@ def pool_redundancy(inp: Inputs) -> Iterable[Finding]:
             "POOL_MIN_SIZE_EQUALS_SIZE",
             f"{_plural(len(pools), 'pool')} stop serving I/O when any one OSD is down",
             f"{listing(pools)}. min_size equals size, so every copy must be up.",
-            "Lower min_size by one, or add redundancy.",
+            "Lower min_size by one where that leaves it above k or one copy; otherwise the "
+            "pool needs more redundancy.",
         )
+
+
+def _by_host(pools: list[Pool]) -> str:
+    """How to have the copies on different hosts. Ceph takes no rule of the one
+    kind for a pool of the other."""
+    ways = []
+    if any(not p.erasure for p in pools):
+        ways.append("`ceph osd crush rule create-replicated by-host default host`")
+    if any(p.erasure for p in pools):
+        ways.append(
+            "for erasure-coded pools `ceph osd erasure-code-profile set by-host k=<k> m=<m> "
+            "crush-failure-domain=host` with the pool's own k and m, and `ceph osd crush rule "
+            "create-erasure ec-by-host by-host`; this takes k+m hosts"
+        )
+    return (
+        f"Move the pools to a rule that separates hosts: {'; '.join(ways)}. Then "
+        "`ceph osd pool set <pool> crush_rule <rule>`. This moves data."
+    )
 
 
 def pool_placement(inp: Inputs) -> Iterable[Finding]:
     topo = inp.topology
     hosts = topo.hosts()
-    same_host: dict[str, list[str]] = {}
+    same_host: dict[str, list[Pool]] = {}
     cannot_place: list[str] = []
-    no_spare: list[str] = []
+    no_spare: dict[str, list[str]] = {}
     mixed: dict[str, list[str]] = {}
     for pool in topo.pools.values():
         rule = topo.rule_of(pool)
@@ -211,15 +240,15 @@ def pool_placement(inp: Inputs) -> Iterable[Finding]:
             continue
         domains = topo.domains(rule)
         if rule.failure_domain == "osd" and len(hosts) > 1:
-            same_host.setdefault(rule.name, []).append(pool.name)
+            same_host.setdefault(rule.name, []).append(pool)
         if len(domains) < pool.size:
             cannot_place.append(
                 f"{pool.name} needs {pool.size} {rule.failure_domain}s, {len(domains)} available"
             )
         elif len(domains) == pool.size and rule.failure_domain != "osd":
-            no_spare.append(pool.name)
+            no_spare.setdefault(rule.failure_domain, []).append(pool.name)
         classes = {o.device_class for o in topo.eligible(rule) if o.device_class}
-        if not rule.device_class and len(classes) > 1:
+        if not rule.by_class and len(classes) > 1:
             mixed.setdefault(f"{rule.name} ({'+'.join(sorted(classes))})", []).append(pool.name)
 
     for rule_name, pools in same_host.items():
@@ -229,11 +258,9 @@ def pool_placement(inp: Inputs) -> Iterable[Finding]:
             "CRUSH_OSD_FAILURE_DOMAIN",
             f"CRUSH rule '{rule_name}' may put all copies of a PG on one host",
             f"Its failure domain is 'osd', and the cluster has {len(hosts)} hosts. Pools "
-            f"using it: {_names(pools)}. Losing one host can make their data unavailable "
-            "or lose it.",
-            "Move the pools to a rule that separates hosts: "
-            "`ceph osd crush rule create-replicated by-host default host`, then "
-            "`ceph osd pool set <pool> crush_rule by-host`. This moves data.",
+            f"using it: {_names(p.name for p in pools)}. Losing one host can make their data "
+            "unavailable or lose it.",
+            _by_host(pools),
         )
     if len(hosts) == 1 and topo.pools:
         yield Finding(
@@ -255,17 +282,17 @@ def pool_placement(inp: Inputs) -> Iterable[Finding]:
             f"{_names(cannot_place)}. Their PGs stay undersized or inactive.",
             "Add failure domains (hosts), or use a pool layout that fits the cluster.",
         )
-    if no_spare:
+    for kind, names in no_spare.items():
         yield Finding(
             "low",
             AVAILABILITY,
             "NO_SPARE_FAILURE_DOMAIN",
-            "No spare host to recover onto",
-            f"{_plural(len(no_spare), 'pool')} ({_names(no_spare)}) use every failure "
+            f"No spare {kind} to recover onto",
+            f"{_plural(len(names), 'pool')} ({_names(names)}) use every failure "
             "domain there is. After losing one, data stays degraded until it is replaced; "
             "the cluster cannot heal itself.",
-            "Normal for three-node clusters. One more host than the replica count gives "
-            "self-healing.",
+            f"Normal for clusters of three. One more {kind} than a pool has copies or shards "
+            "gives self-healing.",
         )
     for rule_name, pools in mixed.items():
         yield Finding(
@@ -424,7 +451,8 @@ def osd_devices(inp: Inputs) -> Iterable[Finding]:
         "high" if osd_domain else "low",
         DATA if osd_domain else OPERATIONS,
         "OSDS_SHARE_DEVICE",
-        f"Several OSDs share one physical device on {_plural(len(shared), 'host')}",
+        f"Several OSDs share one physical device on "
+        f"{_plural(len({host for host, _ in shared}), 'host')}",
         f"{listing}. One device failure takes all of them down at once."
         + (
             " Pools with failure domain 'osd' can have all their copies on that device."
@@ -437,22 +465,22 @@ def osd_devices(inp: Inputs) -> Iterable[Finding]:
 
 
 def osd_memory(inp: Inputs) -> Iterable[Finding]:
+    if inp.config is None:
+        # The targets may be set for single hosts there.
+        return
+
     def target(osd_id: int, host: str, device_class: str | None) -> int:
-        best, rank = inp.osd_memory_target, -1
-        for entry in inp.config:
+        best, rank = inp.osd_memory_target, (-1, -1)
+        sections = ("global", "osd", f"osd.{osd_id}")
+        masks = ("", f"class:{device_class}", f"host:{host}")
+        for entry in inp.config or []:
+            section, mask = entry.get("section"), entry.get("mask") or ""
             if entry.get("name") != "osd_memory_target":
                 continue
-            section, mask = entry.get("section"), entry.get("mask") or ""
-            if section == f"osd.{osd_id}":
-                r = 4
-            elif section == "osd" and mask == f"host:{host}":
-                r = 3
-            elif section == "osd" and device_class and mask == f"class:{device_class}":
-                r = 2
-            elif section in ("osd", "global") and not mask:
-                r = 1 if section == "osd" else 0
-            else:
+            if section not in sections or mask not in masks:
                 continue
+            # A mask makes a difference only within its section.
+            r = (sections.index(section), masks.index(mask))
             if r > rank:
                 try:
                     best, rank = int(entry.get("value")), r  # type: ignore[arg-type]
@@ -460,6 +488,8 @@ def osd_memory(inp: Inputs) -> Iterable[Finding]:
                     continue
         return best
 
+    autotune = inp.option("osd_memory_target_autotune", "osd")
+    tuned = autotune is not None and _truthy(autotune[0])
     classes = {o.id: o.device_class for o in inp.topology.osds.values()}
     wanted: dict[str, int] = {}
     total: dict[str, int] = {}
@@ -496,8 +526,14 @@ def osd_memory(inp: Inputs) -> Iterable[Finding]:
             f"{listing}. OSDs grow towards osd_memory_target as data and load grow, and "
             "mons, mgrs and the kernel need memory too; the result is swapping or OSDs "
             "killed by the kernel under recovery load.",
-            "Lower osd_memory_target for these hosts (`ceph config set osd/host:<host> "
-            "osd_memory_target <bytes>`; not below 2 GiB), or add RAM.",
+            (
+                "cephadm sets the targets here (osd_memory_target_autotune) and overwrites "
+                "what is set by hand: lower mgr/cephadm/autotune_memory_target_ratio, turn "
+                "autotuning off for these hosts, or add RAM."
+                if tuned
+                else "Lower osd_memory_target for these hosts (`ceph config set osd/host:<host> "
+                "osd_memory_target <bytes>`; not below 2 GiB), or add RAM."
+            ),
         )
     if low:
         yield Finding(
@@ -506,7 +542,12 @@ def osd_memory(inp: Inputs) -> Iterable[Finding]:
             "OSD_MEMORY_LOW",
             f"{_plural(len(low), 'OSD')} with a memory target under 2 GiB",
             f"{_names(low)}. BlueStore caches too little below that and gets slow.",
-            "Set osd_memory_target to at least 2 GiB, better 4 GiB.",
+            (
+                "cephadm divides the memory of a host among its daemons "
+                "(osd_memory_target_autotune): run fewer daemons there or add RAM."
+                if tuned
+                else "Set osd_memory_target to at least 2 GiB, better 4 GiB."
+            ),
         )
 
 
@@ -617,30 +658,27 @@ def headroom(inp: Inputs) -> Iterable[Finding]:
     """Could the cluster re-create the data of its fullest host, or OSD?"""
     topo = inp.topology
     hosts = topo.hosts()
-    before = topo.expected_bytes()
+    sizes = topo.copy_bytes()
+    before = topo.expected_bytes(sizes)
     limit = topo.backfillfull_ratio
 
     def worst_after(gone: list[Osd]) -> tuple[float, Osd] | None:
         ids = {o.id for o in gone}
-        after = topo.without(ids).expected_bytes()
+        after = topo.without(ids).expected_bytes(sizes)
         worst: tuple[float, Osd] | None = None
         for osd in topo.osds.values():
             if osd.id in ids or not osd.in_ or not osd.size:
                 continue
-            projected = (osd.used + max(0.0, after[osd.id] - before[osd.id])) / osd.size
+            # Only OSDs that get data to re-create count: a pool that has no failure
+            # domain left for its copies gives them none, and one that is full
+            # already isn't so for this failure.
+            delta = after[osd.id] - before[osd.id]
+            if delta < 1:
+                continue
+            projected = (osd.used + delta) / osd.size
             if worst is None or projected > worst[0]:
                 worst = (projected, osd)
         return worst
-
-    # Only where the cluster would actually re-replicate: there must be a
-    # failure domain left to take the data.
-    def can_heal(gone: list[Osd]) -> bool:
-        ids = {o.id for o in gone}
-        return all(
-            len(topo.domains(topo.rule_of(p), ids)) >= p.size
-            for p in topo.pools.values()
-            if p.raw_used
-        )
 
     # Candidates: every host, and the fullest OSD of every host. Capped, so
     # that the check stays cheap on very large clusters.
@@ -655,7 +693,7 @@ def headroom(inp: Inputs) -> Iterable[Finding]:
             cases.append((f"osd.{fullest.id}", [fullest]))
     stuck = []
     for label, gone in cases:
-        if not any(o.in_ and o.used for o in gone) or not can_heal(gone):
+        if not any(o.in_ and o.used for o in gone):
             continue
         worst = worst_after(gone)
         if worst and worst[0] >= limit:
@@ -808,27 +846,40 @@ def crashes(inp: Inputs) -> Iterable[Finding]:
 
 
 def configuration(inp: Inputs) -> Iterable[Finding]:
-    for name in ("auth_cluster_required", "auth_service_required", "auth_client_required"):
-        if str(inp.option(name) or "").strip().lower() == "none":
-            yield Finding(
-                "critical",
-                CONFIG,
-                "AUTH_DISABLED",
-                f"Authentication is switched off ({name} = none)",
-                "Anyone who can reach the cluster network can read and change everything.",
-                f"`ceph config rm global {name}` to return to cephx.",
-            )
-            break
-    if _truthy(inp.option("mon_allow_pool_size_one")):
+
+    def set_to(name: str, daemon: str, bad: Callable[[str], bool]) -> tuple[str, str] | None:
+        """(value, the command that takes it back) if an option that this type
+        of daemon goes by has a bad value."""
+        found = inp.option(name, daemon)
+        if found is None or not bad(found[0]):
+            return None
+        return found[0], f"`ceph config rm {found[1]} {name}`"
+
+    switched_off = [
+        f"{section} {name}"
+        for name in ("auth_cluster_required", "auth_service_required", "auth_client_required")
+        for section, value in inp.options(name).items()
+        if value.lower() == "none"
+    ]
+    if switched_off:
+        yield Finding(
+            "critical",
+            CONFIG,
+            "AUTH_DISABLED",
+            f"Authentication is switched off ({', '.join(switched_off)} = none)",
+            "Anyone who can reach the cluster network can read and change everything.",
+            "To return to cephx: " + ", ".join(f"`ceph config rm {s}`" for s in switched_off) + ".",
+        )
+    if found := set_to("mon_allow_pool_size_one", "mon", _truthy):
         yield Finding(
             "medium",
             CONFIG,
             "POOL_SIZE_ONE_ALLOWED",
             "Pools without redundancy are permitted (mon_allow_pool_size_one)",
             "The guard against setting a pool to one copy is off.",
-            "`ceph config rm global mon_allow_pool_size_one`.",
+            f"{found[1]}.",
         )
-    if _truthy(inp.option("mon_allow_pool_delete")):
+    if found := set_to("mon_allow_pool_delete", "mon", _truthy):
         yield Finding(
             "low",
             CONFIG,
@@ -836,30 +887,28 @@ def configuration(inp: Inputs) -> Iterable[Finding]:
             "Pool deletion is enabled (mon_allow_pool_delete)",
             "One command deletes a pool with all its data. The option is meant to be "
             "switched on only for the moment a pool is removed.",
-            "`ceph config rm mon mon_allow_pool_delete` (or wherever it is set).",
+            f"{found[1]}.",
         )
-    size = inp.option("osd_pool_default_size")
-    if size is not None and str(size).isdigit() and int(size) < 3:
+    if found := set_to("osd_pool_default_size", "mon", lambda v: v in ("1", "2")):
         yield Finding(
             "medium",
             CONFIG,
             "DEFAULT_POOL_SIZE_LOW",
-            f"New pools get {size} {'copy' if int(size) == 1 else 'copies'} by default",
-            f"osd_pool_default_size is {size}. Pools created by services (RGW, CephFS, "
+            f"New pools get {found[0]} {'copy' if found[0] == '1' else 'copies'} by default",
+            f"osd_pool_default_size is {found[0]}. Pools created by services (RGW, CephFS, "
             "the mgr) inherit it without anyone choosing.",
-            "`ceph config set global osd_pool_default_size 3` once there are enough hosts.",
+            f"{found[1]} once there are enough hosts (default: 3).",
         )
-    if str(inp.option("osd_pool_default_min_size") or "") == "1":
+    if found := set_to("osd_pool_default_min_size", "mon", lambda v: v == "1"):
         yield Finding(
             "medium",
             CONFIG,
             "DEFAULT_MIN_SIZE_1",
             "New pools accept writes with a single copy by default",
             "osd_pool_default_min_size is 1.",
-            "`ceph config rm global osd_pool_default_min_size`.",
+            f"{found[1]}.",
         )
-    interval = inp.option("mon_osd_down_out_interval")
-    if interval is not None and str(interval).strip() in ("0", "0.0"):
+    if found := set_to("mon_osd_down_out_interval", "mon", lambda v: v in ("0", "0.0")):
         yield Finding(
             "medium",
             CONFIG,
@@ -867,21 +916,20 @@ def configuration(inp: Inputs) -> Iterable[Finding]:
             "Failed OSDs are never marked out automatically",
             "mon_osd_down_out_interval is 0, so the data of a dead OSD is not re-created "
             "until someone marks it out by hand.",
-            "`ceph config rm mon mon_osd_down_out_interval` (default: 10 minutes).",
+            f"{found[1]} (default: 10 minutes).",
         )
-    profile = inp.option("osd_mclock_profile")
-    if profile and str(profile) == "high_recovery_ops":
+    if found := set_to("osd_mclock_profile", "osd", lambda v: v == "high_recovery_ops"):
         yield Finding(
             "low",
             CONFIG,
             "RECOVERY_PRIORITISED",
             "Recovery is prioritised over client I/O (osd_mclock_profile)",
             "The high_recovery_ops profile is meant for the duration of a recovery.",
-            "`ceph config rm osd osd_mclock_profile` to return to the balanced default.",
+            f"{found[1]} to return to the balanced default.",
         )
     noisy = []
     per_daemon = []
-    for entry in inp.config:
+    for entry in inp.config or []:
         name, section = str(entry.get("name", "")), str(entry.get("section", ""))
         if name.startswith("debug_"):
             level = re.match(r"\d+", str(entry.get("value", "")))

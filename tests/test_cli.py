@@ -1,19 +1,45 @@
-"""Settings, the command runner, the CLI client and the HTTP front door."""
+"""Settings, the CLI client, the HTTP front door and the process around them."""
 
 from __future__ import annotations
 
+import contextlib
+import math
+import os
+import signal
+import socket
+import sqlite3
+import subprocess
 import sys
+import time
+from collections.abc import Callable, Iterator
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
+import anyio
+import anyio.lowlevel
+import httpx2
 import pytest
 from conftest import FakeCli
 
 from cephmcp import cli as cli_module
-from cephmcp import runner
-from cephmcp.ceph import CephClient, CephError, MicroCephClient
-from cephmcp.cli import BearerAuth, build_parser, is_loopback, main, settings_from
-from cephmcp.config import Settings, env_values, validate
-from cephmcp.runner import CommandError, run_command
+from cephmcp.ceph import (
+    MAX_CONCURRENT_COMMANDS,
+    CephClient,
+    CephError,
+    MicroCephClient,
+    gather,
+)
+from cephmcp.cli import (
+    BearerAuth,
+    build_parser,
+    is_loopback,
+    main,
+    settings_from,
+    transport_security,
+)
+from cephmcp.config import _ENV, ENV_PREFIX, Settings, env_values, validate
+from cephmcp.runner import CommandResult
 
 
 class TestSettings:
@@ -61,35 +87,48 @@ class TestSettings:
         with pytest.raises(ValueError, match="CEPHMCP_COMMAND_TIMEOUT"):
             env_values({"CEPHMCP_COMMAND_TIMEOUT": "soon"})
 
+    @pytest.mark.parametrize("word", ["ture", "2", "y es", "off;"])
+    def test_a_switch_is_yes_or_no(self, word: str) -> None:
+        """Nothing else is taken for a no: that would switch off TLS verification."""
+        with pytest.raises(ValueError, match=r"CEPHMCP_TLS_VERIFY=.*expected yes or no"):
+            env_values({"CEPHMCP_TLS_VERIFY": word})
+        for yes, no in (("1", "0"), (" Yes", "NO"), ("on", "off"), ("TRUE", "False")):
+            assert env_values({"CEPHMCP_RECORD": yes}) == {"record": True}
+            assert env_values({"CEPHMCP_RECORD": no}) == {"record": False}
 
-@pytest.mark.anyio
-class TestRunner:
-    async def test_output_and_exit_status(self) -> None:
-        ok = await run_command(
-            [sys.executable, "-c", "print('hi'); import sys; print('warn', file=sys.stderr)"]
-        )
-        assert (ok.returncode, ok.stdout, ok.stderr) == (0, "hi\n", "warn\n")
-        bad = await run_command([sys.executable, "-c", "raise SystemExit(3)"])
-        assert bad.returncode == 3
+    def test_unknown_variables_are_pointed_out(self, caplog: pytest.LogCaptureFixture) -> None:
+        env = {"CEPHMCP_ALLOW_SECRET": "1", "CEPHMCP_AUTH_TOKEN": "x", "CEPHMCP_LAB_CMD": "x"}
+        assert not self.parse(env=env).allow_secrets
+        assert [r.args for r in caplog.records] == [("CEPHMCP_ALLOW_SECRET",)]
+        assert "is not a setting" in caplog.text
 
-    async def test_stdin(self) -> None:
-        result = await run_command(
-            [sys.executable, "-c", "import sys; print(sys.stdin.read().upper())"], input=b"spec"
-        )
-        assert result.stdout == "SPEC\n"
+    def test_every_variable_that_is_named_otherwise_is_in_the_help(self) -> None:
+        text = build_parser().format_help()
+        options = {o for a in build_parser()._actions for o in a.option_strings}
+        for suffix in _ENV:
+            if "--" + suffix.lower().replace("_", "-") not in options:
+                assert ENV_PREFIX + suffix in text, suffix
 
-    async def test_timeout_kills_the_command(self) -> None:
-        with pytest.raises(CommandError, match=r"timed out after 0\.3s"):
-            await run_command([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.3)
+    @pytest.mark.parametrize(
+        "wrong",
+        [
+            {"command_timeout": 0.0}, {"command_timeout": math.nan}, {"http_timeout": math.inf},
+            {"http_timeout": -1.0}, {"connect_timeout": 0}, {"ceph_exporter_port": 0},
+            {"osd_helper_port": 65536}, {"record_interval": math.nan}, {"record_interval": 1.0},
+            {"history_days": math.inf}, {"history_max_osds": -1}, {"max_output_chars": 10},
+        ],
+    )  # fmt: skip
+    def test_numbers_that_make_no_sense(self, wrong: dict[str, Any]) -> None:
+        with pytest.raises(ValueError, match=r"must|is not a port"):
+            validate(Settings(**wrong))
+        validate(Settings(history_max_osds=0))
 
-    async def test_missing_binary(self) -> None:
-        with pytest.raises(CommandError, match="command not found: /no/such/ceph"):
-            await run_command(["/no/such/ceph", "status"])
-
-    async def test_runaway_output_is_capped(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(runner, "MAX_STDOUT", 1000)
-        result = await run_command([sys.executable, "-c", "print('x' * 100000)"])
-        assert len(result.stdout) == 1000 and result.truncated and result.returncode == 0
+    def test_record_only_needs_somewhere_to_record(self) -> None:
+        for switch in ("--no-state", "--no-record"):
+            with pytest.raises(ValueError, match="record-only records to disk"):
+                self.parse("--record-only", switch)
+        # What the environment says for the servers doesn't hold for the service.
+        assert self.parse("--record-only", env={"CEPHMCP_RECORD": "no"}).state_dir
 
 
 @pytest.mark.anyio
@@ -152,6 +191,73 @@ class TestCephClient:
         cli.responses["status"] = ""
         assert await client.json(["status"]) is None
 
+    async def test_no_message_tells_a_secret(self, cli: FakeCli) -> None:
+        args = ["config", "set", "mgr", "mgr/dashboard/password", "hunter2"]
+        for allowed in (False, True):
+            client = CephClient(Settings(ceph_cmd=("ceph",), allow_secrets=allowed), cli)
+            cli.fail(" ".join(args), "Error EINVAL: no")
+            with pytest.raises(CephError, match="EINVAL") as failed:
+                await client.run(args)
+            del cli.failures[" ".join(args)]
+            cli.responses[" ".join(args)] = "no json"
+            with pytest.raises(CephError, match="did not return JSON") as unreadable:
+                await client.json(args)
+            for err in (failed, unreadable):
+                assert ("hunter2" in str(err.value)) is allowed
+
+    async def test_ceph_and_microceph_share_the_places(self) -> None:
+        running = most = 0
+
+        async def busy(argv: list[str], **kwargs: Any) -> CommandResult:
+            nonlocal running, most
+            running += 1
+            most = max(most, running)
+            await anyio.wait_all_tasks_blocked()
+            running -= 1
+            return CommandResult(argv, 0, "", "", 0.0)
+
+        s = Settings(ceph_cmd=("ceph",), microceph_cmd=("microceph",))
+        client = CephClient(s, busy)
+        beside = MicroCephClient(s, busy, client)
+        await gather(*[lambda c=c: c.run(["status"]) for c in (client, beside) * 10])
+        assert most == MAX_CONCURRENT_COMMANDS
+
+
+@pytest.mark.anyio
+class TestGather:
+    async def test_results_come_in_the_order_of_the_calls(self) -> None:
+        async def after(turns: int) -> int:
+            for _ in range(turns):
+                await anyio.lowlevel.checkpoint()
+            return turns
+
+        assert await gather(lambda: after(5), lambda: after(1)) == [5, 1]
+        assert await gather() == []
+
+    async def test_a_failure_ends_the_others_and_comes_as_itself(self) -> None:
+        async def fails() -> None:
+            raise CephError("no")
+
+        with pytest.raises(CephError, match="no"):
+            await gather(anyio.sleep_forever, lambda: gather(fails, anyio.sleep_forever))
+
+    async def test_an_order_to_stop_comes_before_a_failure(self) -> None:
+        class Stop(BaseException):
+            pass
+
+        async def fails() -> None:
+            await anyio.wait_all_tasks_blocked()
+            raise CephError("no")
+
+        async def stops_when_ended() -> None:
+            try:
+                await anyio.sleep_forever()
+            finally:
+                raise Stop
+
+        with pytest.raises(Stop):
+            await gather(fails, stops_when_ended)
+
 
 class TestHttpFrontDoor:
     def test_loopback(self) -> None:
@@ -197,13 +303,157 @@ class TestHttpFrontDoor:
 
         assert await request([(b"authorization", b"Bearer s3cret")]) == []
         assert reached == ["http"]
-        for headers in ([], [(b"authorization", b"Bearer wrong")], [(b"authorization", b"s3cret")]):
+        # The scheme has no case, and blanks around the token don't belong to it.
+        assert await request([(b"authorization", b"bEARER  s3cret ")]) == []
+        right, name = (b"authorization", b"Bearer s3cret"), b"authorization"
+        for headers in (
+            [],
+            [(name, b"")],
+            [(name, b"Bearer")],
+            [(name, b"Bearer wrong")],
+            [(name, b"s3cret")],
+            [(name, b"Basic s3cret")],
+            [(name, "Bearer s3cret\u00e9".encode())],
+            [right, right],
+            [right, (name, b"Bearer wrong")],
+            [(b"x-authorization", b"Bearer s3cret")],
+        ):
             sent = await request(headers)
             assert sent[0]["status"] == 401
-        assert reached == ["http"]
+        assert reached == ["http", "http"]
         # startup and shutdown events are not requests
         await BearerAuth(app, "s3cret")({"type": "lifespan"}, None, None)
-        assert reached == ["http", "lifespan"]
+        assert reached == ["http", "http", "lifespan"]
+
+    @pytest.mark.parametrize("port", ["0", "65536", "-1"])
+    def test_port(self, port: str, capsys: pytest.CaptureFixture[str]) -> None:
+        with pytest.raises(SystemExit):
+            main(["--transport", "http", "--port", port])
+        assert "is not a port" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "127.0.0.5", "::1"])
+    def test_a_loopback_address_answers_to_its_own_names_only(self, host: str) -> None:
+        rules = transport_security(host)
+        assert rules is not None and rules.enable_dns_rebinding_protection
+        own = f"[{host}]" if ":" in host else host
+        assert {own, f"{own}:*", "localhost:*"} <= set(rules.allowed_hosts)
+        assert {f"http://{own}:*", f"https://{own}:*"} <= set(rules.allowed_origins)
+
+    def test_another_address_has_the_token_for_that(self) -> None:
+        assert transport_security("0.0.0.0") is None and transport_security("node1") is None
+
+
+CEPH = """\
+#!/bin/sh
+case "$*" in
+  *fsid) echo abc-1 ;;
+  *status) echo '{"health": {"status": "HEALTH_OK"}, "pgmap": {"bytes_used": 5}}' ;;
+  *) echo "Error EINVAL: not here" >&2; exit 22 ;;
+esac
+"""
+
+
+class TestProcess:
+    """The program as a service manager runs it, with a stand-in for ceph."""
+
+    @pytest.fixture
+    def start(self, tmp_path: Path) -> Iterator[Callable[..., subprocess.Popen[str]]]:
+        ceph = tmp_path / "ceph"
+        ceph.write_text(CEPH)
+        ceph.chmod(0o755)
+        started: list[subprocess.Popen[str]] = []
+
+        def run(*argv: str) -> subprocess.Popen[str]:
+            command = [sys.executable, "-m", "cephmcp.cli", "--ceph-cmd", str(ceph)]
+            env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
+            started.append(
+                subprocess.Popen(
+                    [*command, "--state-dir", str(tmp_path / "state"), *argv],
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+            return started[-1]
+
+        yield run
+        for process in started:
+            process.kill()
+            process.communicate()
+
+    @staticmethod
+    def recorded(tmp_path: Path) -> tuple[int, int]:
+        """(samples, leases) in the history file."""
+        with closing(sqlite3.connect(tmp_path / "state" / "abc-1.db")) as db:
+            tables = ("SELECT count(DISTINCT ts) FROM points", "SELECT count(*) FROM lease")
+            return tuple(db.execute(query).fetchone()[0] for query in tables)  # type: ignore[return-value]
+
+    def wait_for_a_sample(self, tmp_path: Path) -> None:
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            with contextlib.suppress(sqlite3.Error):
+                if self.recorded(tmp_path) == (1, 1):
+                    return
+            time.sleep(0.05)
+        pytest.fail("nothing was recorded")
+
+    def test_recording_only_ends_in_order(
+        self, start: Callable[..., subprocess.Popen[str]], tmp_path: Path
+    ) -> None:
+        process = start("--record-only")
+        self.wait_for_a_sample(tmp_path)
+        process.send_signal(signal.SIGTERM)
+        out, err = process.communicate(timeout=30)
+        assert process.returncode == 0 and out == "" and "Traceback" not in err
+        assert "recording every 60s into" in err
+        assert self.recorded(tmp_path) == (1, 0), "the next one can take over at once"
+
+    def test_over_http(self, start: Callable[..., subprocess.Popen[str]], tmp_path: Path) -> None:
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        url = f"http://127.0.0.1:{port}/mcp"
+        process = start("--transport", "http", "--port", str(port), "--auth-token", "s3cret")
+        self.wait_for_a_sample(tmp_path)
+        hello = {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"},
+            },
+        }  # fmt: skip
+        accept = {"accept": "application/json, text/event-stream"}
+        token = {"authorization": "Bearer s3cret"}
+        with httpx2.Client(trust_env=False, headers=accept, timeout=20) as client:
+            until = time.monotonic() + 20
+            while True:
+                try:
+                    refused = client.post(url, json=hello)
+                    break
+                except httpx2.ConnectError:
+                    assert time.monotonic() < until
+                    time.sleep(0.05)
+            assert (refused.status_code, refused.headers["www-authenticate"]) == (401, "Bearer")
+            answer = client.post(url, json=hello, headers=token)
+            assert answer.status_code == 200 and '"name":"cephmcp"' in answer.text
+            # A web page that has its own name lead here, and one that sends from elsewhere.
+            for lie, status in (({"host": "evil.example"}, 421), ({"origin": "http://x"}, 403)):
+                assert client.post(url, json=hello, headers=token | lie).status_code == status
+        process.send_signal(signal.SIGTERM)
+        out, err = process.communicate(timeout=30)
+        assert process.returncode == 0 and out == "" and "Traceback" not in err
+        assert self.recorded(tmp_path) == (1, 0)
+
+    def test_the_client_goes_away(
+        self, start: Callable[..., subprocess.Popen[str]], tmp_path: Path
+    ) -> None:
+        process = start()
+        self.wait_for_a_sample(tmp_path)
+        out, err = process.communicate(timeout=30)  # closes its stdin
+        assert process.returncode == 0 and out == "" and "Traceback" not in err
+        assert self.recorded(tmp_path) == (1, 0)
 
 
 @pytest.mark.anyio
@@ -214,7 +464,7 @@ async def test_check_reports_what_is_reachable(
     monkeypatch.setattr(
         cli_module,
         "build_server",
-        lambda settings: real(settings, runner=cli, transport=net.transport),
+        lambda settings, **more: real(settings, runner=cli, transport=net.transport, **more),
     )
     assert await cli_module.check(Settings(ceph_cmd=("ceph",))) == 0
     out = capsys.readouterr().out

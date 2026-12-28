@@ -5,10 +5,10 @@ from __future__ import annotations
 import argparse
 import ast
 import os
-import shutil
 from pathlib import Path
 from typing import ClassVar
 
+import anyio
 import pytest
 from conftest import FakeCli, advertise, fixture
 
@@ -95,6 +95,8 @@ DESTRUCTIVE = [
     ["osd", "destroy", "3"],
     ["osd", "rm", "3"],
     ["auth", "rm", "client.x"],
+    ["auth", "rotate", "client.x"],
+    ["osd", "pool", "force-remove-snap", "x"],
     ["fs", "rm", "cephfs", "--yes-i-really-mean-it"],
     ["orch", "rm", "rgw.default"],
     ["orch", "apply", "osd", "--all-available-devices"],
@@ -140,6 +142,7 @@ async def test_destructive_commands_need_the_extra_switch(cli: FakeCli, args: li
         ["dashboard", "get-grafana-api-password"],
         # reading an option that is named like a secret reveals it
         ["config", "get", "client.rgw", "rgw_keystone_admin_password"],
+        ["tell", "osd.0", "config", "get", "rgw_opa_token"],
     ],
 )
 async def test_secret_revealing_commands(cli: FakeCli, args: list[str]) -> None:
@@ -210,6 +213,50 @@ async def test_setting_a_secret_is_not_revealing_one(cli: FakeCli) -> None:
         ["config", "set", "client.rgw", "rgw_keystone_admin_password", "new"]
     )
     assert verdict.level == "write" and not verdict.secret
+    advertise(cli, "dashboard set-rgw-api-secret-key", "dashboard reset-rgw-api-secret-key")
+    for command in (
+        "set-grafana-api-password",
+        "set-rgw-api-secret-key",
+        "reset-rgw-api-secret-key",
+    ):
+        verdict = await policy(cli, mode="admin").check_ceph(["dashboard", command])
+        assert verdict.level == "write" and not verdict.secret
+
+
+@pytest.mark.anyio
+async def test_more_words_than_the_command_has(cli: FakeCli) -> None:
+    """While no manager is active, `ceph -h` doesn't list the managers' commands:
+    what follows one that is listed may make it another."""
+    cli.responses["-h"] = "Monitor commands:\n" + "".join(
+        f"{line:<40} X\n" for line in ("osd perf", "health [<detail>]", "status")
+    )
+    assert (await policy(cli).check_ceph(["osd", "perf"])).level == "read"
+    assert (await policy(cli).check_ceph(["health", "detail"])).level == "read"
+    with pytest.raises(Denied, match="read-only"):
+        await policy(cli).check_ceph(["osd", "perf", "query", "add", "client_id"])
+    verdict = await policy(cli, mode="admin").check_ceph(["osd", "perf", "query", "add", "x"])
+    assert verdict.level == "write"
+
+
+@pytest.mark.anyio
+async def test_the_command_list_has_to_be_whole(cli: FakeCli) -> None:
+    complete = cli.responses["-h"]
+    checking = policy(cli)
+    cli.fail("-h", "Error: no route to a monitor", 1, "status      X\n")
+    with pytest.raises(Denied, match="cannot verify"):
+        await checking.check_ceph(["status"])
+    cli.failures.clear()
+    assert cli.responses["-h"] == complete
+    assert (await checking.check_ceph(["status"])).level == "read"
+
+
+@pytest.mark.anyio
+async def test_the_command_list_is_asked_for_once(cli: FakeCli) -> None:
+    checking = policy(cli)
+    async with anyio.create_task_group() as tg:
+        for _ in range(5):
+            tg.start_soon(checking.check_ceph, ["status"])
+    assert cli.calls == ["-h"]
 
 
 @pytest.mark.anyio
@@ -264,6 +311,7 @@ class TestMicroceph:
             ["cluster", "maintenance", "enter", "node2"],
             ["cluster", "maintenance", "enter", "node2", "--dry-run=false"],
             ["pool", "set-rf", "rbd", "--size=3"],
+            ["certificate", "set", "rgw"],
         ],
     )
     def test_write(self, args: list[str]) -> None:
@@ -272,7 +320,8 @@ class TestMicroceph:
     @pytest.mark.parametrize(
         "args",
         [["disk", "remove", "3"], ["cluster", "remove", "node2"], ["cluster", "bootstrap"],
-         ["cluster", "migrate", "a", "b"], ["replication", "promote"], ["unheard", "of"]],
+         ["cluster", "migrate", "a", "b"], ["replication", "promote"], ["unheard", "of"],
+         ["certificate", "unheard-of"]],
     )  # fmt: skip
     def test_destructive(self, args: list[str]) -> None:
         assert classify_microceph(args).level == "destructive"
@@ -291,6 +340,17 @@ class TestMicroceph:
     def test_refused_outright(self, args: list[str]) -> None:
         with pytest.raises(Denied):
             classify_microceph(args)
+
+    def test_modes_and_secrets(self, cli: FakeCli) -> None:
+        reveal = ["cluster", "config", "get", "rgw_opa_token"]
+        for mode in ("read-only", "admin"):
+            with pytest.raises(Denied, match="--allow-secrets"):
+                policy(cli, mode=mode).check_microceph(reveal)
+        assert policy(cli, allow_secrets=True).check_microceph(reveal).secret
+        with pytest.raises(Denied, match="read-only"):
+            policy(cli).check_microceph(["disk", "add", "loop,4G,1"])
+        with pytest.raises(Denied, match="--allow-destructive"):
+            policy(cli, mode="admin").check_microceph(["disk", "remove", "3"])
 
 
 # What the ceph CLI's own argument parser accepts (ceph.in, Ceph 20.2): option
@@ -389,11 +449,11 @@ def test_the_parser_table_matches_the_policy() -> None:
 
 
 def test_the_parser_table_matches_the_installed_cli() -> None:
-    """Against the real thing, where there is one: the `ceph` script on PATH,
-    or the file CEPH_CLI_SOURCE names (ceph.in from a source tree)."""
-    source = os.environ.get("CEPH_CLI_SOURCE") or shutil.which("ceph")
+    """Against the real thing, when CEPH_CLI_SOURCE names it: ceph.in from a source
+    tree, or an installed `ceph`. Never whatever this host happens to have."""
+    source = os.environ.get("CEPH_CLI_SOURCE")
     if not source:
-        pytest.skip("no ceph CLI here; set CEPH_CLI_SOURCE to check against one")
+        pytest.skip("set CEPH_CLI_SOURCE to check against a ceph CLI")
     tree = ast.parse(Path(source).read_text())
     function = next(
         n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "parse_cmdargs"
@@ -510,7 +570,8 @@ async def test_a_value_that_begins_with_a_dash(cli: FakeCli) -> None:
     admin = policy(cli, mode="admin")
     with pytest.raises(Denied, match="write options as --name or --name=value"):
         await admin.check_ceph(["config", "set", "osd", "some_option", "-x"])
-    assert (await admin.check_ceph(["config", "set", "osd", "some_option", "--value=-x"])).level
+    decided = await admin.check_ceph(["config", "set", "osd", "some_option", "--value=-x"])
+    assert decided.level == "write"
 
 
 class TestMicrocephFlags:

@@ -17,8 +17,11 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=2.3,<3",
+    "mcp-types>=2.3,<3",
     "httpx2>=2.10",
     "anyio>=4.9",
+    "pydantic>=2.12",
+    "uvicorn>=0.31",
 ]
 
 [project.scripts]

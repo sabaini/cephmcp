@@ -101,9 +101,23 @@ def test_the_worst_that_passes_is_over_soon(pattern: str, search: bool) -> None:
 def test_all_texts_together(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(patterns, "SECONDS", 0.0)
     mine = Pattern("a.*b")
-    assert mine._left == 0
     with pytest.raises(PatternError, match="took more than"):
         mine.fits("ab")
+
+
+def test_all_patterns_of_a_call_together() -> None:
+    shared = patterns.Budget()
+    first, second = Pattern("a.*b", budget=shared), Pattern("b.*c", budget=shared)
+    assert first.fits("ab")
+    shared.left = 0
+    with pytest.raises(PatternError, match="took more than"):
+        second.fits("bc")
+
+
+def test_a_line_break_is_a_character_like_others() -> None:
+    # Of `(a|aa)+.*` the end takes what comes, so that nothing is tried twice: only
+    # as long as a dot fits everything.
+    assert Pattern("a.*").fits("a\nb") and Pattern("a.b", search=True).fits("xa\nb")
 
 
 def test_long_texts() -> None:

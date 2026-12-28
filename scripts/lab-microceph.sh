@@ -41,14 +41,19 @@ for n in "${names[@]}"; do
     log "launching $n"
     lxc launch -q "$IMAGE" "$n" --vm \
       -c limits.cpu="$CPU" -c limits.memory="$MEM" -d root,size="$DISK"
+  elif [ "$(lxc list -f csv -c s "^$n\$")" != RUNNING ]; then
+    log "starting $n"
+    lxc start "$n"
   fi
 done
 
 for n in "${names[@]}"; do
+  up=
   for _ in $(seq 1 120); do
-    lxc exec "$n" -- true 2>/dev/null && break
+    lxc exec "$n" -- true 2>/dev/null && up=1 && break
     sleep 2
   done
+  [ -n "$up" ] || { log "$n does not answer, giving up"; exit 1; }
   lxc exec "$n" -- cloud-init status --wait >/dev/null 2>&1 || true
 done
 log "VMs ready"
@@ -97,7 +102,9 @@ if ! lxc exec "$first" -- microceph status >/dev/null 2>&1; then
 fi
 
 for n in "${names[@]:1}"; do
-  if ! lxc exec "$first" -- microceph cluster list 2>/dev/null | grep -qw "$n"; then
+  # Without the list it isn't known who has joined: that ends the script here.
+  members=$(lxc exec "$first" -- microceph cluster list)
+  if ! grep -Fqw -- "$n" <<<"$members"; then
     log "joining $n"
     token=$(lxc exec "$first" -- microceph cluster add "$n")
     lxc exec "$n" -- microceph cluster join "$token"

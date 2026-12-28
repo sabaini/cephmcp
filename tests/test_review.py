@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from itertools import product
 from typing import Any
 
 import pytest
@@ -36,17 +38,11 @@ def healthy(**extra: Any) -> review.Inputs:
 class TestTopology:
     def test_rules(self) -> None:
         by_host = parse_rule(synth.rule(0, "r", "host"))
-        assert (by_host.failure_domain, by_host.root, by_host.device_class) == (
-            "host",
-            "default",
-            None,
-        )
+        assert (by_host.failure_domain, by_host.takes) == ("host", (("default", None),))
+        assert not by_host.by_class
         by_class = parse_rule(synth.rule(1, "fast", "rack", take="default~ssd"))
-        assert (by_class.failure_domain, by_class.root, by_class.device_class) == (
-            "rack",
-            "default",
-            "ssd",
-        )
+        assert (by_class.failure_domain, by_class.takes) == ("rack", (("default", "ssd"),))
+        assert by_class.by_class
         assert parse_rule(synth.rule(2, "flat", "osd")).failure_domain == "osd"
         stretch = parse_rule(
             {
@@ -74,6 +70,39 @@ class TestTopology:
             }
         )
         assert two_step.failure_domain == "host"
+        by_rack = parse_rule(
+            {
+                "rule_id": 5,
+                "rule_name": "racks",
+                "steps": [
+                    {"op": "take", "item_name": "default"},
+                    {"op": "choose_firstn", "num": 0, "type": "rack"},
+                    {"op": "chooseleaf_firstn", "num": 1, "type": "host"},
+                    {"op": "emit"},
+                ],
+            }
+        )
+        assert by_rack.failure_domain == "rack"
+
+    def test_a_rule_that_takes_from_two_parts(self) -> None:
+        """The first copy on SSD, the others on HDD."""
+        steps: list[dict[str, Any]] = [
+            {"op": "take", "item_name": "default~ssd"},
+            {"op": "chooseleaf_firstn", "num": 1, "type": "host"},
+            {"op": "emit"},
+            {"op": "take", "item_name": "default~hdd"},
+            {"op": "chooseleaf_firstn", "num": -1, "type": "host"},
+            {"op": "emit"},
+        ]
+        classes = {"a": "ssd", "b": "hdd", "c": "hdd", "d": "nvme"}
+        topo = synth.topology(
+            {h: [{"id": i, "class": c}] for i, (h, c) in enumerate(classes.items())},
+            [synth.pool(1, "hybrid", used=30)],
+            [{"rule_id": 0, "rule_name": "hybrid", "steps": steps}],
+        )
+        assert sorted(o.id for o in topo.eligible(topo.rules[0])) == [0, 1, 2]
+        assert topo.placeable(topo.pools[1]) == 3
+        assert topo.rules[0].by_class and not topo.rules[0].simple
 
     def test_tree(self) -> None:
         topo = synth.topology(synth.three_hosts(), [synth.pool(1, "rbd")])
@@ -478,6 +507,125 @@ class TestChecks:
         assert found["DEBUG_LOGGING"].detail.startswith("osd debug_osd=20/20.")
         assert found["PER_DAEMON_OVERRIDES"].detail.startswith("osd.3 osd_max_backfills.")
 
+    def test_what_is_set_for_a_type_counts(self) -> None:
+        """Not what is set for all daemons, nor for one of them or behind a mask."""
+
+        def found(**sections: str) -> dict[str, review.Finding]:
+            name = "osd_mclock_profile"
+            return codes(
+                healthy(
+                    config=[
+                        {"section": s.replace("_", "."), "name": name, "value": v, "mask": ""}
+                        for s, v in sections.items()
+                    ]
+                )
+            )
+
+        fast, code = "high_recovery_ops", "RECOVERY_PRIORITISED"
+        assert "`ceph config rm osd osd_mclock_profile`" in found(osd=fast)[code].fix
+        assert "`ceph config rm global osd_mclock_profile`" in found(**{"global": fast})[code].fix
+        assert code not in found(**{"global": fast, "osd": "balanced"})
+        assert code in found(**{"global": "balanced", "osd": fast})
+        assert code not in found(osd_3=fast) and code not in found(mon=fast)
+        masked = {"section": "osd", "mask": "host:a", "name": "osd_mclock_profile", "value": fast}
+        assert code not in codes(healthy(config=[masked]))
+
+    def test_every_way_to_switch_authentication_off(self) -> None:
+        found = codes(
+            healthy(
+                config=[
+                    {"section": "osd", "name": "auth_cluster_required", "value": "none"},
+                    {"section": "global", "name": "auth_service_required", "value": "None"},
+                    {"section": "global", "name": "auth_client_required", "value": "cephx"},
+                ]
+            )
+        )["AUTH_DISABLED"]
+        assert "osd auth_cluster_required, global auth_service_required = none" in found.finding
+        assert "`ceph config rm osd auth_cluster_required`" in found.fix
+        assert "`ceph config rm global auth_service_required`" in found.fix
+        assert "auth_client_required" not in found.fix
+
+    def test_advice_for_the_kind_of_pool(self) -> None:
+        def fix(*pools: Any) -> str:
+            hosts = {h: [{"id": 2 * i}, {"id": 2 * i + 1}] for i, h in enumerate("abc")}
+            flat = [synth.rule(0, "flat", "osd")]
+            return codes(inputs(hosts, list(pools), flat))["CRUSH_OSD_FAILURE_DOMAIN"].fix
+
+        copies = synth.pool(1, "r")
+        shards = synth.pool(2, "e", size=3, min_size=2, profile="ec21")
+        assert "create-replicated" in fix(copies) and "create-erasure" not in fix(copies)
+        assert "create-erasure" in fix(shards) and "create-replicated" not in fix(shards)
+        assert "create-erasure" in fix(copies, shards) and "create-replicated" in fix(
+            copies, shards
+        )
+
+    def test_the_spare_is_of_the_kind_the_rule_spreads_over(self) -> None:
+        c = synth.cluster(
+            synth.three_hosts(), [synth.pool(1, "rbd")], [synth.rule(0, "racks", "rack")]
+        )
+        nodes = c["osd df tree"]["nodes"]
+        root = nodes[0]
+        for i, host in enumerate(root["children"]):
+            nodes.append({"id": -100 - i, "name": f"r{i}", "type": "rack", "children": [host]})
+        root["children"] = [-100, -101, -102]
+        topo = build(c["osd df tree"], c["osd dump"], c["osd crush rule dump"], c["df detail"])
+        found = codes(review.Inputs(topology=topo))["NO_SPARE_FAILURE_DOMAIN"]
+        assert found.finding == "No spare rack to recover onto" and "One more rack" in found.fix
+
+    def test_headroom_is_judged_over_all_pools(self) -> None:
+        """A pool that spans all hosts can't be re-created after one is lost. The
+        other one can, and has no room for it."""
+        hosts = synth.three_hosts(used=80)
+        hosts["d"] = [{"id": 6, "used": 80}, {"id": 7, "used": 80}]
+        wide = synth.pool(2, "wide", size=4, min_size=3, used=40)
+        found = codes(inputs(hosts, [synth.pool(1, "rbd", used=600), wide]))
+        assert "Losing host" in found["NO_HEADROOM_FOR_FAILURE"].detail
+        # What is full already isn't so because of a failure elsewhere.
+        lone = synth.three_hosts(used=10)
+        lone["c"][1]["used"] = 97
+        lone["c"][1]["class"] = "ssd"
+        rules = [synth.rule(0, "hdd", take="default~hdd")]
+        assert "NO_HEADROOM_FOR_FAILURE" not in codes(
+            inputs(lone, [synth.pool(1, "rbd", used=50)], rules)
+        )
+
+    def test_memory_without_the_configuration(self) -> None:
+        """It may say that the targets are lower: no finding from a gap."""
+        meta = [{"id": i, "hostname": "a", "mem_total_kb": str(8 * 2**20)} for i in range(4)]
+        assert "OSD_MEMORY_OVERCOMMIT" in codes(healthy(osd_metadata=meta))
+        assert "OSD_MEMORY_OVERCOMMIT" not in codes(healthy(osd_metadata=meta, config=None))
+
+    def test_memory_that_cephadm_tunes(self) -> None:
+        meta = [{"id": i, "hostname": "a", "mem_total_kb": str(8 * 2**20)} for i in range(4)]
+        autotune = {"section": "osd", "name": "osd_memory_target_autotune", "value": "true"}
+        found = codes(healthy(osd_metadata=meta, config=[autotune]))
+        assert "autotune_memory_target_ratio" in found["OSD_MEMORY_OVERCOMMIT"].fix
+        assert "config set osd/host" not in found["OSD_MEMORY_OVERCOMMIT"].fix
+
+    def test_a_host_mask_on_all_daemons_gives_way_to_the_type(self) -> None:
+        meta = [{"id": 0, "hostname": "a", "mem_total_kb": str(64 * 2**20)}]
+        gib = 2**30
+
+        def low(*entries: tuple[str, str, int]) -> bool:
+            config = [
+                {"section": s, "mask": m, "name": "osd_memory_target", "value": str(v)}
+                for s, m, v in entries
+            ]
+            return "OSD_MEMORY_LOW" in codes(healthy(osd_metadata=meta, config=config))
+
+        assert low(("global", "host:a", gib))
+        assert not low(("global", "host:a", gib), ("osd", "", 4 * gib))
+        assert low(("osd", "class:hdd", 4 * gib), ("osd", "host:a", gib))
+        assert not low(("osd", "host:b", gib))
+
+    def test_devices_are_counted_by_host(self) -> None:
+        meta = [
+            {"id": i, "hostname": "a", "bluestore_bdev_devices": f"nvme{i // 2}n1"}
+            for i in range(4)
+        ]
+        found = codes(healthy(osd_metadata=meta))["OSDS_SHARE_DEVICE"]
+        assert found.finding.endswith("on 1 host")
+
     def test_health_checks(self) -> None:
         health = {
             "status": "HEALTH_ERR",
@@ -624,9 +772,9 @@ class TestRunbooks:
             assert "there are: triage" in await h.error("runbook", name="nope")
 
     def test_lines_fit_a_terminal(self) -> None:
-        for situation in (Situation(), Situation(admin=True), Situation(True, True, True)):
+        for answers in product((False, True), repeat=4):
             for runbook in RUNBOOKS:
-                for line in runbook.render(situation, "x").splitlines():
+                for line in runbook.render(Situation(*answers), "x").splitlines():
                     assert len(line) <= 100, (runbook.name, line)
 
 
@@ -639,21 +787,28 @@ def test_scenario_fixtures_are_complete() -> None:
 @pytest.mark.anyio
 async def test_runbooks_only_name_tools_that_exist(harness: Any) -> None:
     """A runbook that sends the model to a tool the server does not have is worse than none."""
-    import re
-
     async with harness(mode="admin", allow_destructive=True, microceph_cmd=("microceph",)) as h:
-        offered = set(await h.tools())
-    mentioned: set[str] = set()
-    for situation in (Situation(), Situation(True, True, True)):
-        for runbook in RUNBOOKS:
-            text = runbook.render(situation, "x")
-            mentioned |= set(re.findall(r"\b[a-z]+_[a-z_]+\b", text))
-    # Words that begin like a tool name but are an option or an argument.
-    not_tools = {"osd_mclock_profile", "crash_id"}
-    prefixes = (
-        "cluster", "osd", "pool", "pg", "daemon", "metrics", "history", "capacity", "change",
-        "maintenance", "what", "io", "health", "crash", "config", "perf", "ceph",
-    )  # fmt: skip
-    unknown = {word for word in mentioned - offered - not_tools if word.split("_")[0] in prefixes}
-    assert not unknown, unknown
+        offered = await h.tools()
+    texts = [
+        runbook.render(Situation(*answers), "x")
+        for answers in product((False, True), repeat=4)
+        for runbook in RUNBOOKS
+    ]
+    mentioned = set(re.findall(r"\b[a-z]+_[a-z_]+\b", "\n".join(texts)))
+    # Written like a tool, but an option, an argument, a field or a value.
+    not_tools = {
+        "crash_id", "high_client_ops", "historic_slow", "on_the_way", "osd_mclock_profile",
+        "queued_for_pg", "recovery_state", "sort_by", "used_pct",
+    }  # fmt: skip
+    assert mentioned - not_tools <= set(offered)
     assert {"cluster_review", "what_changed", "io_top", "osd_outliers", "change_log"} <= mentioned
+    # And with arguments the tool takes: "osd_list state=down sort_by=used_pct".
+    calls = {
+        (tool, name)
+        for tool, arguments in re.findall(r"\b([a-z_]+)((?:\s+[a-z_]+=\S+)+)", "\n".join(texts))
+        if tool in offered
+        for name in re.findall(r"\b([a-z_]+)=", arguments)
+    }
+    assert {("simulate", "scenario"), ("osd_list", "state"), ("what_changed", "since")} <= calls
+    unknown = {(t, name) for t, name in calls if name not in offered[t].input_schema["properties"]}
+    assert not unknown

@@ -7,10 +7,12 @@ from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.parse import parse_qs
 
+import httpx2
 import pytest
 from conftest import (
     EXPORTER_URL,
     MGR_URL,
+    NO_ORCHESTRATOR,
     PROMETHEUS_URL,
     FakeCli,
     FakeEndpoints,
@@ -21,12 +23,10 @@ from conftest import (
 
 from cephmcp.metrics import EXPORTER, MGR, Scrape, Source, merge
 from cephmcp.promtext import parse
-from cephmcp.tools.perf import parse_time
 
 pytestmark = pytest.mark.anyio
 
 Make = Callable[..., Harness]
-NO_ORCHESTRATOR = "Error ENOENT: No orchestrator configured (try `ceph orch set backend`)"
 
 
 def without_orchestrator(cli: FakeCli) -> None:
@@ -176,7 +176,7 @@ async def test_an_answer_that_is_too_much(
     harness: Any, net: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A query may match every series there is: what comes is not read to its end."""
-    monkeypatch.setattr("cephmcp.tools.perf.MOST_ANSWER", 1 << 20)
+    monkeypatch.setattr("cephmcp.metrics.MOST_ANSWER", 1 << 20)
     series = {"metric": {"x": "y" * 1000}, "value": [0, "1"]}
     data = {"resultType": "vector", "result": [series] * 2000}
     net.prometheus = {"status": "success", "data": data}
@@ -262,18 +262,18 @@ class TestRate:
         assert {r["ceph_daemon"]: r["per_sec"] for r in rows(out)} == {"osd.0": 100, "osd.1": 200}
         assert len([r for r in net.requests if str(r.url) == EXPORTER_URL]) == 2
 
-    async def test_a_sample_warmed_by_another_caller_is_dated_when_it_was_taken(
+    async def test_a_rate_starts_from_a_sample_of_its_own(
         self, harness: Make, net: FakeEndpoints, clock: Any
     ) -> None:
-        changing(net, EXPORTER_URL, [exporter_page(1000, 1.0), exporter_page(1300, 1.5)])
+        pages = [exporter_page(400, 0.5), exporter_page(1000, 1.0), exporter_page(1300, 1.5)]
+        changing(net, EXPORTER_URL, pages)
         async with harness() as h:
             await h.call("metrics_query", metric="ceph_osd_op_w")  # somebody scrapes
             clock.now += 1.5  # ... and a moment later a rate is asked for
             out = await h.call("metrics_rate", metric="ceph_osd_op_w", seconds=1.5)
-        # The first sample is the reused one, 1.5 s old when the measurement begins:
-        # 300 more operations over the 3 s between the two samples, not over 1.5 s.
-        assert out["interval_s"] == 3
-        assert {r["ceph_daemon"]: r["per_sec"] for r in rows(out)} == {"osd.0": 100, "osd.1": 200}
+        # Not from the one that was read before, which other endpoints may not have.
+        assert out["interval_s"] == 1.5
+        assert {r["ceph_daemon"]: r["per_sec"] for r in rows(out)} == {"osd.0": 200, "osd.1": 400}
 
     async def test_latency_is_the_average_over_the_interval(
         self, harness: Make, net: FakeEndpoints
@@ -345,6 +345,49 @@ class TestOverview:
         slowest = rows(ops["slowest_osds_write"])
         assert slowest == [{"osd": "osd.1", "host": "cephmcp-adm", "ops_per_sec": 20, "avg_ms": 10}]
 
+    async def test_hosts_are_compared(self, harness: Make, net: FakeEndpoints) -> None:
+        """Each host's exporter tells about its own OSDs only."""
+        other = "http://node2:9926/metrics"
+
+        def of(osd: int, page: str) -> str:
+            return "".join(
+                line
+                for line in page.splitlines(keepends=True)
+                if line.startswith("#") or f'"osd.{osd}"' in line
+            )
+
+        for osd, url in enumerate((EXPORTER_URL, other)):
+            pages = [exporter_page(1000, 1.0), exporter_page(1100, 1.5)]
+            changing(net, url, [of(osd, page) for page in pages])
+        net.pages[MGR_URL] = "".join(
+            f'ceph_osd_metadata{{ceph_daemon="osd.{n}",hostname="node{n + 1}"}} 1\n' for n in (0, 1)
+        )
+        async with harness(ceph_exporter_urls=(EXPORTER_URL, other)) as h:
+            ops = (await h.call("perf_overview", seconds=10))["osd_ops"]
+        assert ops["write"] == {"ops_per_sec": 30, "avg_ms": 8.333}
+        assert rows(ops["by_host_write"]) == [
+            {"host": "node2", "ops_per_sec": 20, "avg_ms": 10},
+            {"host": "node1", "ops_per_sec": 10, "avg_ms": 5},
+        ]
+
+    async def test_exporters_that_go_away_meanwhile(
+        self, harness: Make, net: FakeEndpoints, clock: Any
+    ) -> None:
+        """The latencies can't be told then. The rest is known all the same."""
+        started = clock.now
+
+        def page() -> str:
+            if clock.now > started:
+                raise httpx2.ConnectError("connection refused")
+            return exporter_page(1000, 1.0)
+
+        net.pages = {EXPORTER_URL: page}
+        async with harness() as h:
+            out = await h.call("perf_overview", seconds=10)
+        assert out["health"] == "HEALTH_WARN" and "osd_commit_latency_ms" in out
+        assert "osd_ops" not in out
+        assert any("connection refused" in n for n in out["notes"])
+
     async def test_without_sampling_returns_at_once(
         self, harness: Make, net: FakeEndpoints
     ) -> None:
@@ -409,14 +452,3 @@ class TestPromQL:
             await h.call("prometheus_query", query="up")
         request = next(r for r in net.requests if "/api/v1/" in str(r.url))
         assert request.headers["authorization"].startswith("Basic ")
-
-
-def test_parse_time() -> None:
-    now = 1_000_000.0
-    assert parse_time("now", now) == now
-    assert parse_time("-15m", now) == now - 900
-    assert parse_time("-2h", now) == now - 7200
-    assert parse_time("-1d", now) == now - 86400
-    assert parse_time("1700000000", now) == 1_700_000_000.0
-    assert parse_time("2026-11-11T12:00:00Z", now) == "2026-11-11T12:00:00Z"
-    assert parse_time(None, now) is None

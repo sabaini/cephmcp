@@ -77,10 +77,9 @@ async def test_read_only_tools_answer() -> None:
         assert "cluster_flags" not in offered
 
         # The first host of the cluster: can it be rebooted? Either answer is fine.
-        hosts = await client.call_tool("osd_list", {"limit": 1})
         host = table["rows"][0][table["columns"].index("host")]
         verdict = await client.call_tool("simulate", {"scenario": "reboot", "hosts": [host]})
-        assert not verdict.is_error and not hosts.is_error, verdict.content
+        assert not verdict.is_error, verdict.content
         assert json.loads(verdict.content[0].text)["verdict"] in (
             "safe",
             "safe, with caveats",

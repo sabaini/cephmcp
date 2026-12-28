@@ -21,18 +21,22 @@ from mcp.server.mcpserver.resolve import Elicit, Resolve
 from pydantic import Field
 
 from .. import guard, whatif
-from ..app import App, UsageError
-from ..ceph import CephError
+from ..app import EXPECTED, App
+from ..ceph import CephError, gather
 from ..guard import Approval
-from ..http import HttpError
-from ..policy import Denied
 from ..render import compact
-from ..topology import is_clean
+from ..topology import is_active, is_clean
 from . import simulate
 from .common import word
 
 MICROCEPH, CEPHADM, PLAIN = "MicroCeph", "cephadm", "no orchestrator"
 POLL = 3.0
+CODE_LIFE = 1800.0
+"""Seconds for which a confirmation code is good."""
+LOOK = 10.0
+"""Seconds a look at the cluster may take, however little of the wait is left."""
+NO_ORCHESTRATOR = 2
+"""ENOENT: what `ceph orch status` exits with where none is set up."""
 Step = list[str]
 
 
@@ -81,7 +85,7 @@ class Plan:
         """A code for everything the operator is shown about this plan: what
         it affects, how it is assessed and what it runs. An approval counts
         for the plan with this code and no other."""
-        return guard.code_for(self.question(), *self.commands(), *self.notes)
+        return guard.code_for(self.question(), *self.commands(), *self.notes, *self.result.notes)
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -107,22 +111,42 @@ class Planner:
 
     def __init__(self, app: App):
         self.app = app
-        self._deployment: str | None = None
-        self.asked: dict[tuple[str, bool, bool], str] = {}
-        """The plan each pending question to an operator was about, by its code."""
+        self._codes: dict[str, float] = {}
+        """Confirmation codes that were given out and not used, and when."""
         self.one_at_a_time = Lock()
         """Held from the last look at the cluster until the change is made: two hosts
         that may each go down alone may not both."""
 
     async def deployment(self) -> str:
-        if self._deployment is None:
-            if self.app.microceph.available:
-                self._deployment = MICROCEPH
-            else:
-                status = await self.app.ceph.try_json(["orch", "status"], {}) or {}
-                managed = status.get("available") and status.get("backend") == "cephadm"
-                self._deployment = CEPHADM if managed else PLAIN
-        return self._deployment
+        """What manages the daemons. An orchestrator that doesn't answer is not
+        the same as none: taking it for none would leave the daemons running."""
+        if self.app.microceph.available:
+            return MICROCEPH
+        try:
+            status = await self.app.ceph.json(["orch", "status"]) or {}
+        except CephError as exc:
+            if exc.returncode == NO_ORCHESTRATOR:
+                return PLAIN
+            raise
+        if status.get("backend") != "cephadm":
+            return PLAIN
+        if not status.get("available"):
+            raise CephError(
+                "cephadm manages this cluster but is not available now: "
+                f"{status.get('reason') or 'no reason given'}"
+            )
+        return CEPHADM
+
+    def give_code(self, plan: Plan) -> str:
+        now = self.app.clock()
+        self._codes = {c: at for c, at in self._codes.items() if now - at < CODE_LIFE}
+        self._codes[plan.code] = now
+        return plan.code
+
+    def take_code(self, code: str) -> str:
+        """The code, if it was given out lately: once, as it stands for one yes."""
+        at = self._codes.pop(code, None)
+        return code if at is not None and self.app.clock() - at < CODE_LIFE else ""
 
     async def plan(self, host: str, stop_daemons: bool, force: bool) -> Plan:
         word(host, "host name")
@@ -194,28 +218,34 @@ def planner(app: App) -> Planner:
     return app.extras.setdefault("maintenance", Planner(app))
 
 
-async def approve_maintenance(
-    ctx: Context, host: str, stop_daemons: bool, force: bool
-) -> Elicit[Approval] | str:
-    """Ask the operator, showing what the server found and what it will run."""
+async def plan_to_approve(ctx: Context, host: str, stop_daemons: bool, force: bool) -> Plan | None:
+    """The plan that a person is asked about, if one is: the answer counts for
+    this one and no other."""
     app = guard.app_of(ctx)
     if not app.settings.admin or app.settings.approval == "off":
-        return guard.NOT_NEEDED
+        return None
     if app.settings.approval != "required" and not guard.can_ask(ctx):
         # Nobody to ask: the tool shows the plan itself.
-        return guard.ASK_AGENT
+        return None
     try:
-        plan = await planner(app).plan(host, stop_daemons, force)
-    except (CephError, HttpError, Denied, UsageError) as exc:
+        return await planner(app).plan(host, stop_daemons, force)
+    except EXPECTED as exc:
         raise ToolError(app.scrub(str(exc))) from None
-    if not plan.safe and not (force and app.settings.destructive):
+
+
+async def approve_maintenance(
+    ctx: Context, force: bool, shown: Annotated[Plan | None, Resolve(plan_to_approve)]
+) -> Elicit[Approval] | str:
+    """Ask the operator, showing what the server found and what it will run."""
+    settings = guard.app_of(ctx).settings
+    if not settings.admin or settings.approval == "off":
+        return guard.NOT_NEEDED
+    if shown is None:
+        return guard.ASK_AGENT
+    if not shown.safe and not (force and settings.destructive):
         # The tool refuses this anyway; no need to trouble anyone.
         return guard.ASK_AGENT
-    asking = guard.request(ctx, plan.question())
-    if isinstance(asking, Elicit):
-        # Remember which plan the question is about: the answer counts for that one.
-        planner(app).asked[(host, stop_daemons, force)] = plan.code
-    return asking
+    return guard.request(ctx, shown.question())
 
 
 def register(server: MCPServer, app: App) -> None:
@@ -235,11 +265,14 @@ def register(server: MCPServer, app: App) -> None:
                 outputs.append(output[-1500:])
         return ran, outputs
 
-    async def observe(osds: list[int]) -> dict[str, Any] | None:
+    async def observe(osds: list[int], seconds: float) -> dict[str, Any] | None:
         """Where the host's OSDs and the cluster's PGs stand; None if the
-        cluster did not say (which is not the same as "all down")."""
-        status = await ceph.try_json(["status"])
-        dump = await ceph.try_json(["osd", "dump"])
+        cluster did not say in this time (which is not the same as "all down")."""
+        limit = min(app.settings.command_timeout, max(seconds, LOOK))
+        status, dump = await gather(
+            lambda: ceph.try_json(["status"], timeout=limit),
+            lambda: ceph.try_json(["osd", "dump"], timeout=limit),
+        )
         if not isinstance(status, dict) or not isinstance(dump, dict):
             return None
         up = {o.get("osd") for o in dump.get("osds") or [] if o.get("up")}
@@ -252,7 +285,7 @@ def register(server: MCPServer, app: App) -> None:
             "down": sorted(i for i in osds if i not in up),
             "up": sorted(i for i in osds if i in up),
             "pgs": sum(states.values()),
-            "not_active": sum(n for s, n in states.items() if "active" not in s),
+            "not_active": sum(n for s, n in states.items() if not is_active(s)),
             "in_transition": sum(
                 n for s, n in states.items() if "peering" in s or "activating" in s
             ),
@@ -266,16 +299,32 @@ def register(server: MCPServer, app: App) -> None:
     ) -> tuple[dict[str, Any] | None, float, bool]:
         """Poll until done(observation) holds or the time is up. The last
         observation is None if the cluster did not answer."""
+        start = app.clock()
         waited = 0.0
-        seen = await observe(osds)
-        while (seen is None or not done(seen)) and waited < seconds:
+        seen = await observe(osds, seconds)
+        while (seen is None or not done(seen)) and (waited := app.clock() - start) < seconds:
             # Progress is a courtesy to the client, never a reason to fail.
             with contextlib.suppress(Exception):
                 await ctx.report_progress(waited, seconds, what)
             await sleep(POLL)
-            waited += POLL
-            seen = await observe(osds)
+            seen = await observe(osds, seconds - (app.clock() - start))
+        waited = round(app.clock() - start, 1)
         return seen, waited, seen is not None and bool(done(seen))
+
+    async def entry_of(host: str) -> int | None:
+        """The change that put the host into maintenance, which leaving undoes.
+        None too if the journal can't be read: the change itself is made by then."""
+        with contextlib.suppress(CephError):
+            store = await app.history.store()
+            for c in await app.history.call(store.changes):
+                if (
+                    c.tool == "maintenance_enter"
+                    and c.arguments.get("host") == host
+                    and c.outcome == "done"
+                    and not c.undone_by
+                ):
+                    return c.id
+        return None
 
     UNVERIFIED = (
         "applied, but the result could not be verified: the cluster did not answer. "
@@ -287,6 +336,7 @@ def register(server: MCPServer, app: App) -> None:
         ctx: Context,
         host: Annotated[str, Field(description="The host to take down.")],
         approval: Annotated[ElicitationResult[Approval], Resolve(approve_maintenance)],
+        shown: Annotated[Plan | None, Resolve(plan_to_approve)],
         stop_daemons: Annotated[
             bool,
             Field(
@@ -341,28 +391,27 @@ def register(server: MCPServer, app: App) -> None:
                 policy.require(
                     "destructive", "forcing a host into maintenance against the assessment"
                 )
-            if not guard.granted(approval, confirm, plan.code):
+            if not guard.granted(ctx, approval, plans.take_code(confirm), plan.code):
                 return compact(
                     {
                         "applied": False,
                         "status": "confirmation needed",
                         **plan.summary(),
-                        "confirm": plan.code,
+                        "confirm": plans.give_code(plan),
                         "next": "Show this plan to the operator. To go ahead, call "
                         "maintenance_enter again with the same arguments and "
-                        f"confirm='{plan.code}'.",
+                        f"confirm='{plan.code}'. The code is good once, for "
+                        f"{CODE_LIFE / 60:.0f} minutes, and for this plan only.",
                     }
                 )
-            if guard.by_person(approval):
-                # The operator answered a question about one particular plan. If the
-                # cluster has changed since it was put, this is a different plan.
-                shown = plans.asked.pop((host, stop_daemons, force), None)
-                if shown != plan.code:
-                    raise ToolError(
-                        "Not applied: the cluster changed while the approval was pending, so "
-                        "the plan is no longer the one that was approved. Call maintenance_enter "
-                        "again to have the current plan approved."
-                    )
+            # The operator answered a question about one particular plan. If the
+            # cluster has changed since it was put, this is a different plan.
+            if guard.by_person(approval) and (shown is None or shown.code != plan.code):
+                raise ToolError(
+                    "Not applied: the cluster changed while the approval was pending, so "
+                    "the plan is no longer the one that was approved. Call maintenance_enter "
+                    "again to have the current plan approved."
+                )
             client = guard.client_name(ctx)
             arguments = {"host": host, "stop_daemons": stop_daemons, "force": force}
             summary = f"host {host} into maintenance ({plan.deployment})"
@@ -532,26 +581,13 @@ def register(server: MCPServer, app: App) -> None:
                 client=client,
             )
             raise
-        # Leaving is the undo of entering: mark the entry it closes.
-        store = await app.history.store()
-        entered = next(
-            (
-                c.id
-                for c in await app.history.call(store.changes)
-                if c.tool == "maintenance_enter"
-                and c.arguments.get("host") == host
-                and c.outcome == "done"
-                and not c.undone_by
-            ),
-            None,
-        )
         change = await app.journal(
             "maintenance_exit",
             f"host {host} out of maintenance ({deployment})",
             arguments=arguments,
             commands=ran,
             client=client,
-            undoes=entered,
+            undoes=await entry_of(host),
         )
         seen, spent, clean = await wait_until(
             ctx,

@@ -92,7 +92,10 @@ class TestFigures:
 
     def test_gaps_split_a_line(self) -> None:
         points = [(0.0, 1.0), (60.0, 1.0), (120.0, 1.0), (900.0, 2.0), (960.0, 2.0)]
-        assert [len(s) for s in charts._segments(points, 200)] == [3, 2]
+        assert [len(s) for s in charts._segments(points)] == [3, 2]
+        # What a gap is depends on the line: hourly averages have none here.
+        hourly = [(3600.0 * hour, 1.0) for hour in (0, 1, 2, 9, 10)]
+        assert [len(s) for s in charts._segments(hourly)] == [3, 2]
 
     def test_only_what_stands_out_keeps_its_colour(self) -> None:
         lines = [charts.Line(f"osd.{i}", [(0.0, 10.0), (1.0, 10.0 + i / 10)]) for i in range(8)]
@@ -272,6 +275,20 @@ class TestTool:
         async with harness() as h:
             _, summary = picture(await h.content("chart", kind="osds", metric="pgs"))
         assert summary["by_host"]["cephmcp-3"]["osd.5 down"] == "down"
+
+    async def test_more_osds_than_a_picture_has_room_for(
+        self, harness: Any, cli: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The figures are of all of them, also of those that aren't drawn."""
+        cli.use("microceph")
+        async with harness() as h:
+            everything, summary = picture(await h.content("chart", kind="osds"))
+            assert "not_drawn" not in summary
+            monkeypatch.setattr("cephmcp.tools.charts.MAX_CELLS", 3)
+            some, partly = picture(await h.content("chart", kind="osds"))
+        assert partly.pop("not_drawn") == "3 OSDs: the picture has room for 3"
+        assert partly == summary
+        assert some.size[1] < everything.size[1]
 
     async def test_capacity(self, harness: Any, cli: Any, clock: Any) -> None:
         cli.use("microceph")

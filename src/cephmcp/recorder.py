@@ -8,6 +8,7 @@ It only ever reads from the cluster.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import socket
@@ -23,15 +24,17 @@ from .config import Settings
 from .history import Event, Store, database_path
 from .http import HttpError
 from .metrics import Collection, MetricsHub, rates
+from .timeline import fmt_span
 from .topology import is_clean
 
 log = logging.getLogger("cephmcp.recorder")
 T = TypeVar("T")
 
-KIB = 1024
 HEALTH_LEVEL = {"HEALTH_OK": 0, "HEALTH_WARN": 1, "HEALTH_ERR": 2}
 COMPACT_EVERY = 3600.0
 STATE_KEY = "fingerprint"
+LAST_WORD = 5.0
+"""Seconds to give the lease back when the server ends."""
 LATENCIES = (("op_w", "ceph_osd_op_w_latency"), ("op_r", "ceph_osd_op_r_latency"))
 
 
@@ -65,7 +68,16 @@ class History:
 
     async def call(self, method: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         """Run a Store method (bound, e.g. store.read) off the event loop."""
-        return await anyio.to_thread.run_sync(partial(method, *args, **kwargs))
+        try:
+            return await anyio.to_thread.run_sync(partial(method, *args, **kwargs))
+        except (sqlite3.Error, OSError) as exc:
+            raise CephError(f"cannot use the history: {exc}") from exc
+
+    async def release(self, owner: str) -> None:
+        """Give the right to record back, if it can have been taken: what was
+        never opened isn't opened for this."""
+        if self._store is not None:
+            await self.call(self._store.release, owner)
 
     def close(self) -> None:
         if self._store is not None:
@@ -107,8 +119,8 @@ def cluster_values(
         "cluster/read_ops_sec": pgmap.get("read_op_per_sec", 0),
         "cluster/write_ops_sec": pgmap.get("write_op_per_sec", 0),
         "cluster/recovery_bytes_sec": pgmap.get("recovering_bytes_per_sec", 0),
-        "cluster/degraded_pct": 100 * pgmap.get("degraded_ratio", 0),
-        "cluster/misplaced_pct": 100 * pgmap.get("misplaced_ratio", 0),
+        "cluster/degraded_pct": 100 * (pgmap.get("degraded_ratio") or 0),
+        "cluster/misplaced_pct": 100 * (pgmap.get("misplaced_ratio") or 0),
         "cluster/pgs_not_clean": (pgmap.get("num_pgs") or 0) - clean,
         "cluster/osds": osdmap.get("num_osds"),
         "cluster/osds_up": osdmap.get("num_up_osds"),
@@ -232,6 +244,7 @@ def fingerprint(
         "flags": sorted(set((osd_dump or {}).get("flags_set") or []) - routine),
         "quorum": sorted(status.get("quorum_names") or []),
         "have_osd_dump": bool(osd_dump),
+        "have_weights": bool(weights),
     }
 
 
@@ -257,6 +270,10 @@ def diff(old: Mapping[str, Any], new: Mapping[str, Any], ts: float) -> list[Even
 
     if old.get("have_osd_dump") and new.get("have_osd_dump"):
         old_osds, new_osds = old.get("osds") or {}, new.get("osds") or {}
+        levels = [("reweight", "reweight")]
+        # A state saved by an older version doesn't say, and mostly has them.
+        if old.get("have_weights", True) and new.get("have_weights", True):
+            levels.insert(0, ("crush_weight", "CRUSH weight"))
         for osd in sorted(new_osds.keys() - old_osds.keys(), key=int):
             add("osd", f"osd.{osd}", f"osd.{osd} added on host {new_osds[osd].get('host')}")
         for osd in sorted(old_osds.keys() - new_osds.keys(), key=int):
@@ -270,7 +287,7 @@ def diff(old: Mapping[str, Any], new: Mapping[str, Any], ts: float) -> list[Even
                 add("osd", name, f"{name} restarted")
             if a.get("in") != b.get("in"):
                 add("osd", name, f"{name} marked {'in' if b.get('in') else 'out'}")
-            for key, label in (("crush_weight", "CRUSH weight"), ("reweight", "reweight")):
+            for key, label in levels:
                 if a.get("in") == b.get("in") and a.get(key) != b.get(key):
                     add(
                         "osd",
@@ -351,11 +368,12 @@ class Recorder:
             found = diff(saved.get("state") or {}, state, now)
             if found and gap > 3 * self._settings.record_interval:
                 # Nobody was watching: the changes happened some time in the gap.
-                note = f" (noticed after {_span(gap)} without recording)"
+                note = f" (noticed after {fmt_span(gap)} without recording)"
                 found = [Event(e.ts, e.kind, e.subject, e.message + note) for e in found]
             events.extend(found)
-        await self._history.call(store.write, now, values, events)
-        await self._history.call(store.set_state, STATE_KEY, {"at": now, "state": state})
+        await self._history.call(
+            store.write, now, values, events, {STATE_KEY: {"at": now, "state": state}}
+        )
         if now - self._compacted >= COMPACT_EVERY:
             await self._history.call(store.compact, now, self._settings.history_days)
             self._compacted = now
@@ -394,24 +412,14 @@ class Recorder:
                     if mine:
                         await self.sample()
                         self.last_error = ""
-                except (CephError, HttpError, sqlite3.Error, OSError) as exc:
+                except Exception as exc:
+                    # Whatever it is: the next sample may work, and the tools do without.
                     if str(exc) != self.last_error:
-                        log.warning("history sample failed: %s", exc)
+                        expected = isinstance(exc, CephError | HttpError)
+                        log.warning("history sample failed: %s", exc, exc_info=not expected)
                     self.last_error = str(exc)
                 await self._sleep(max(1.0, interval - (self._clock() - started)))
         finally:
             self.running = False
-            with anyio.CancelScope(shield=True):
-                try:
-                    store = await self._history.store()
-                    await self._history.call(store.release, self.owner)
-                except (CephError, sqlite3.Error, OSError):
-                    pass
-
-
-def _span(seconds: float) -> str:
-    """90 -> '90s', 5400 -> '1.5h', 200000 -> '2.3d'."""
-    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
-        if seconds >= size:
-            return f"{seconds / size:.3g}{unit}"
-    return f"{seconds:.0f}s"
+            with anyio.move_on_after(LAST_WORD, shield=True), contextlib.suppress(CephError):
+                await self._history.release(self.owner)

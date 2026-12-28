@@ -100,11 +100,14 @@ def by_person(decision: ElicitationResult[Any]) -> bool:
     return isinstance(decision, AcceptedElicitation) and isinstance(decision.data, Approval)
 
 
-def granted(decision: ElicitationResult[Any], confirm: str, code: str) -> bool:
+def granted(
+    ctx: Context[Any, Any], decision: ElicitationResult[Any], confirm: str, code: str
+) -> bool:
     """Whether a guarded operation may go ahead.
 
     False means: show the plan and ask the caller to repeat the call with the
-    confirmation code. A person saying no raises instead.
+    confirmation code. A person saying no raises instead, and so does the lack
+    of an answer where there is a person to ask, or has to be one.
     """
     if isinstance(decision, DeclinedElicitation | CancelledElicitation):
         raise ToolError("Not applied: the operator did not approve it.")
@@ -115,4 +118,10 @@ def granted(decision: ElicitationResult[Any], confirm: str, code: str) -> bool:
         return True
     if answer == NOT_NEEDED:
         return True
+    if app_of(ctx).settings.approval == "required" or can_ask(ctx):
+        # Nobody was asked, as the operation would have been refused then.
+        raise ToolError(
+            "Not applied: a person has to approve this, and has not been asked yet. "
+            "Call the tool again."
+        )
     return bool(confirm) and secrets.compare_digest(confirm, code)
