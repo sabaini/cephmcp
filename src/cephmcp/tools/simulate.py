@@ -13,8 +13,9 @@ from .. import whatif
 from ..app import App, UsageError
 from ..ceph import CephClient, gather
 from ..render import compact
+from ..runner import CommandResult
 from ..topology import Topology, build, is_clean
-from .common import osd_id, word
+from .common import load_topology, osd_id, word
 
 Scenario = Literal["reboot", "fail", "drain", "add"]
 
@@ -100,6 +101,10 @@ def resolve(state: State, hosts: list[str] | None, osds: list[int] | None) -> se
     return ids
 
 
+def _reason(answer: CommandResult) -> str:
+    return (answer.stderr.strip().splitlines() or ["no reason given"])[-1]
+
+
 async def ceph_opinion(
     ceph: CephClient, state: State, hosts: list[str], ids: set[int], result: whatif.Result
 ) -> None:
@@ -112,30 +117,26 @@ async def ceph_opinion(
         try:
             said = json.loads(answer.stdout)
         except ValueError:
-            said = {}
-        if "ok_to_stop" in said:
+            said = None
+        if not isinstance(said, dict) or "ok_to_stop" not in said:
+            # It failed before it could judge, which is no yes.
+            said = {"ok_to_stop": answer.returncode == 0}
+        if said["ok_to_stop"]:
+            opinion["osd ok-to-stop"] = "yes"
+        else:
+            count = said.get("num_not_ok_pgs")
             opinion["osd ok-to-stop"] = (
-                "yes"
-                if said["ok_to_stop"]
-                else f"no: {said.get('num_not_ok_pgs', '?')} PGs are or would become inactive"
+                "no" if count is None else f"no: {count} PGs are or would become inactive"
             )
-            if not said["ok_to_stop"] and result.verdict in (whatif.SAFE, whatif.CAVEATS):
+            if result.verdict in (whatif.SAFE, whatif.CAVEATS):
                 # Ceph also counts PGs that are inactive already; do not contradict it.
-                result.worsen(
-                    whatif.UNSAFE,
-                    "`ceph osd ok-to-stop` refuses: "
-                    + (answer.stderr.strip().splitlines() or ["no reason given"])[-1],
-                )
+                result.worsen(whatif.UNSAFE, f"`ceph osd ok-to-stop` refuses: {_reason(answer)}")
     mons = sorted(n for n, h in state.services.mons.items() if h in set(hosts))
     if mons:
         answer = await ceph.run(["mon", "ok-to-stop", *mons], check=False)
         opinion["mon ok-to-stop"] = "yes" if answer.returncode == 0 else "no"
         if answer.returncode != 0 and result.verdict in (whatif.SAFE, whatif.CAVEATS):
-            result.worsen(
-                whatif.UNSAFE,
-                "`ceph mon ok-to-stop` refuses: "
-                + (answer.stderr.strip().splitlines() or ["no reason given"])[-1],
-            )
+            result.worsen(whatif.UNSAFE, f"`ceph mon ok-to-stop` refuses: {_reason(answer)}")
     if opinion:
         result.sections["ceph_agrees"] = opinion
 
@@ -179,8 +180,6 @@ async def run(
     add_size: str = "",
     add_class: str = "",
 ) -> whatif.Result:
-    state = await load_state(ceph)
-    topo = state.topology
     if scenario == "add":
         if hosts or osds:
             raise UsageError("scenario 'add' takes add_host, add_count and add_size")
@@ -194,12 +193,15 @@ async def run(
         except ValueError as exc:
             raise UsageError(str(exc)) from None
         result = whatif.Result(f"add {add_count} OSD(s) of {add_size} to {add_host}")
+        topo = await load_topology(ceph)
         whatif.expansion_section(topo, add_host, [size] * add_count, add_class or None, result)
         return result
 
-    ids = resolve(state, hosts, osds)
     if not hosts and not osds:
         raise UsageError(f"scenario {scenario!r} needs hosts or osds")
+    state = await load_state(ceph)
+    topo = state.topology
+    ids = resolve(state, hosts, osds)
     targets = whatif.describe_targets(topo, hosts or [], ids)
     if scenario == "reboot":
         result = whatif.Result(f"{targets} stop for a while and come back")
@@ -209,7 +211,8 @@ async def run(
         await ceph_opinion(ceph, state, hosts or [], ids, result)
         current_state(state, result)
         if result.verdict != whatif.UNSAFE:
-            scope = " ".join(hosts) if hosts else " ".join(f"osd.{i}" for i in sorted(ids))
+            on_hosts = {o.id for h in hosts or [] for o in topo.osds_of(h)}
+            scope = " ".join([*(hosts or []), *(f"osd.{i}" for i in sorted(ids - on_hosts))])
             result.sections["how"] = (
                 f"Set noout for the duration (`ceph osd set-group noout {scope}`) so that "
                 "nothing is re-replicated, and clear it afterwards. maintenance_enter and "

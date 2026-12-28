@@ -13,25 +13,24 @@ from pydantic import Field
 
 from ..app import App, UsageError
 from ..ceph import gather
-from ..http import HttpError
 from ..metrics import (
     EXPORTER,
     MGR,
     Collection,
     Labels,
     aggregate,
+    label_patterns,
     rates,
     select,
 )
 from ..patterns import Pattern
 from ..render import compact, fmt_rate, limited, num, table
-from ..turns import Places
 from .cluster import digest_status
+from .common import window
 from .storage import osd_rows
 
 Row = tuple[str, Labels, float]
 Aggregate = Literal["sum", "avg", "min", "max", "count"]
-MAX_COMMON_LABELS = 8
 
 
 def sample_table(
@@ -115,33 +114,7 @@ def latency_summary(
     return [(key, latency_value(d_sum, d_count)) for key, (d_sum, d_count) in groups.items()]
 
 
-_RELATIVE = re.compile(r"^-(\d+(?:\.\d+)?)([smhdw])$")
-_UNIT = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
-
-
-def parse_time(value: str | None, now: float) -> float | str | None:
-    """'-15m', 'now', epoch seconds or an RFC 3339 timestamp."""
-    if value is None:
-        return None
-    value = value.strip()
-    if value in ("", "now"):
-        return now
-    m = _RELATIVE.match(value)
-    if m:
-        return now - float(m.group(1)) * _UNIT[m.group(2)]
-    try:
-        return float(value)
-    except ValueError:
-        return value  # let Prometheus parse a timestamp
-
-
-MOST_QUERIES = 4
-"""Queries of clients that Prometheus works on at once."""
-MOST_ANSWER = 32 << 20
-
-
 def register(server: MCPServer, app: App) -> None:
-    queries = Places(MOST_QUERIES)
     hub = app.metrics
     ceph = app.ceph
 
@@ -157,13 +130,12 @@ def register(server: MCPServer, app: App) -> None:
             )
         return collection
 
-    async def sample_twice(
-        seconds: float, names: Iterable[str]
-    ) -> tuple[Collection, Collection, float, str]:
-        """Two collections `seconds` apart. The mgr module refreshes its
-        output only every scrape interval, so metrics that come from it alone
-        need a longer wait to show any change."""
-        before = await collect()
+    async def another(
+        before: Collection, seconds: float, names: Iterable[str]
+    ) -> tuple[Collection, float, str]:
+        """A second collection `seconds` after `before`, how long after it was, and
+        a note. The mgr module refreshes its output only every scrape interval, so
+        metrics that come from it alone need a longer wait to show any change."""
         found = await hub.discover()
         note = ""
         mgr_only = any(before.kinds_of(n) == {MGR} for n in names)
@@ -177,7 +149,7 @@ def register(server: MCPServer, app: App) -> None:
         # Never a reused scrape here: with a short interval it would be the
         # very sample the interval started from, and every rate would be zero.
         after = await collect(fresh=True)
-        return before, after, after.time - before.time, note
+        return after, after.time - before.time, note
 
     @app.tool(server, title="Metric sources")
     async def metrics_sources(
@@ -307,7 +279,7 @@ def register(server: MCPServer, app: App) -> None:
         selected = select(collection.metrics, metric)
         rows: list[Row] = [(name, enrich(s.labels), s.value) for name, s in selected]
         if labels:
-            patterns = {k: Pattern(v, f"label {k}") for k, v in labels.items()}
+            patterns = label_patterns(labels)
             rows = [
                 r for r in rows if all(rx.fits(dict(r[1]).get(k, "")) for k, rx in patterns.items())
             ]
@@ -359,17 +331,19 @@ def register(server: MCPServer, app: App) -> None:
         is an average since daemon start). This call takes `seconds` to return.
         """
         # Before anyone waits for a sample.
-        patterns = {k: Pattern(v, f"label {k}") for k, v in (labels or {}).items()}
-        first = await collect()
-        pair = metric not in first.metrics and f"{metric}_sum" in first.metrics
+        patterns = label_patterns(labels)
+        # All endpoints at the same moment: one that was read for another call a
+        # second ago would have a longer interval than the others.
+        before = await collect(fresh=True)
+        pair = metric not in before.metrics and f"{metric}_sum" in before.metrics
         names = (
             [f"{metric}_sum", f"{metric}_count"]
             if pair
-            else [n for n, _ in select(first.metrics, metric)]
+            else [n for n, _ in select(before.metrics, metric)]
         )
         if not names:
             raise UsageError(f"no metric matches {metric!r}; use metrics_search to find names")
-        before, after, elapsed, note = await sample_twice(seconds, set(names))
+        after, elapsed, note = await another(before, seconds, set(names))
         enrich = after.enricher()
 
         def keep(lb: Labels) -> bool:
@@ -477,16 +451,17 @@ def register(server: MCPServer, app: App) -> None:
         found = await hub.discover()
         notes.extend(found.notes)
         if seconds > 0 and found.sources:
+            after = None
             try:
-                first = await collect()
+                before = await collect(fresh=True)
+                if "ceph_osd_op_w_latency_sum" in before.metrics:
+                    wanted = {"ceph_osd_op_w_latency_sum", "ceph_osd_op_r_latency_sum"}
+                    after, elapsed, note = await another(before, seconds, wanted)
+                    if note:
+                        notes.append(note)
             except UsageError as exc:
-                first = None
                 notes.append(str(exc))
-            if first is not None and "ceph_osd_op_w_latency_sum" in first.metrics:
-                wanted = {"ceph_osd_op_w_latency_sum", "ceph_osd_op_r_latency_sum"}
-                before, after, elapsed, note = await sample_twice(seconds, wanted)
-                if note:
-                    notes.append(note)
+            if after is not None:
                 ops: dict[str, Any] = {
                     "interval_s": num(elapsed, 1),
                     "source": "ceph-exporter"
@@ -554,34 +529,14 @@ def register(server: MCPServer, app: App) -> None:
                 "No Prometheus server is known. The operator can set --prometheus-url; "
                 "meanwhile use metrics_query and metrics_rate, which read the exporters."
             )
-        s = app.settings
-        auth = (
-            (s.prometheus_username, s.prometheus_password or "") if s.prometheus_username else None
-        )
-        now = hub.now()
         if start is None:
-            path = "/api/v1/query"
-            params: dict[str, Any] = {"query": query}
+            body = await hub.ask_prometheus(base, "query", {"query": query})
         else:
-            t0, t1 = parse_time(start, now), parse_time(end or "now", now)
+            t0, t1 = window(start, end or "now", hub.now())
             if step is None:
-                span = (t1 - t0) if isinstance(t0, float) and isinstance(t1, float) else 3600.0
-                if span <= 0:
-                    raise UsageError("start must be before end")
-                step = max(1.0, round(span / 60))
-            path = "/api/v1/query_range"
-            params = {"query": query, "start": t0, "end": t1, "step": step}
-        async with queries.one():
-            response = await app.http.request(
-                "POST", base + path, data=params, auth=auth, most=MOST_ANSWER
-            )
-        try:
-            body = response.json()
-        except ValueError:
-            raise HttpError(f"Prometheus at {base} returned HTTP {response.status_code}") from None
-        if body.get("status") != "success":
-            raise UsageError(
-                f"Prometheus rejected the query: {body.get('error', response.status_code)}"
+                step = max(1.0, round((t1 - t0) / 60))
+            body = await hub.ask_prometheus(
+                base, "query_range", {"query": query, "start": t0, "end": t1, "step": step}
             )
         data = body.get("data") or {}
         result = data.get("result")

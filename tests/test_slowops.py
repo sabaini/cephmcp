@@ -6,6 +6,7 @@ lost 2% of the packets it sent."""
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -24,6 +25,7 @@ from cephmcp.slowops import (
     Records,
     by_osd,
     cause,
+    causes_of,
     ends,
     parse,
 )
@@ -149,12 +151,16 @@ def test_of_several_the_one_others_waited_for() -> None:
     sure = [op(request=f"client.4.0:{n}", osd=1, copies_on=(2, 3)) for n in range(3)]
     copies = known(*(copy(3, 98, request=o.request) for o in sure))
     vague = op(request="client.4.0:9", osd=4, copies_on=(3, 5))
-    waits, causes = by_osd([*sure, vague], copies)
+    causes, likely = causes_of([*sure, vague], copies)
+    assert causes[vague.request] == Cause((3,), DRIVES) and likely == {vague.request}
+    waits = by_osd([*sure, vague], causes, likely)
     assert [(w.osd, w.operations, w.likely, w.took_part) for w in waits] == [(3, 4, 1, 4)]
-    assert causes[vague.request] == Cause((3,), DRIVES)
+    # Of a part of them the same is said as of all.
+    [alone] = by_osd([vague], causes, likely)
+    assert (alone.osd, alone.operations, alone.likely, alone.took_part) == (3, 1, 1, 1)
     # Without anything that tells them apart nobody is named.
-    waits, causes = by_osd([vague], NOTHING)
-    assert waits == [] and causes[vague.request] == Cause((3, 5), UNKNOWN)
+    causes, likely = causes_of([vague], NOTHING)
+    assert by_osd([vague], causes) == [] and causes[vague.request] == Cause((3, 5), UNKNOWN)
 
 
 def test_the_host_at_the_end_of_every_late_way() -> None:
@@ -201,6 +207,9 @@ class TestRecords:
             {"osd": -1},
             {"copies_on": ["x"]},
             {"own_ms": "1"},
+            {"own_ms": -1},
+            {"ms": math.nan},
+            {"at": math.inf},
         ],
     )
     def test_nothing_else_passes(self, wrong: dict[str, Any]) -> None:
@@ -269,7 +278,7 @@ class TestTool:
     async def test_asks_no_osd(self, harness: Make, helpers: FakeEndpoints, cli: FakeCli) -> None:
         async with harness() as h:
             await h.call("slow_ops")
-        assert sorted(cli.calls) == ["mon metadata", "osd metadata"]
+        assert cli.calls == ["osd metadata"]
         assert {str(r.url) for r in helpers.requests} == {url(host) for host in HOSTS}
         assert {r.method for r in helpers.requests} == {"GET"}
 
@@ -291,6 +300,57 @@ class TestTool:
         assert out["osds_told"] == 8 and "1 of 3 hosts told nothing (node3" in out["notes"][0]
         # The slow disk is on another one, and is still found.
         assert rows(out["waited_for"])[0]["osd"] == "osd.9"
+
+    async def test_part_of_them_waited_for_the_same(
+        self, harness: Make, helpers: FakeEndpoints
+    ) -> None:
+        """What is known of the others still counts when only one client is asked for."""
+        async with harness() as h:
+            every = rows((await h.call("slow_ops", since="-3m", limit=200))["slowest"])
+            for client in {o["client"] for o in every}:
+                part = await h.call("slow_ops", since="-3m", client=client, limit=200)
+                assert rows(part["slowest"]) == [o for o in every if o["client"] == client]
+
+    @pytest.mark.parametrize(("seconds", "told"), [(4, False), (40, True), (-40, True)])
+    async def test_clocks_that_are_apart(
+        self, harness: Make, helpers: FakeEndpoints, seconds: float, told: bool
+    ) -> None:
+        ahead = {**SAID["node2"], "at": SAID["node1"]["at"] + seconds}
+        helpers.pages[url("node1")] = json.dumps(SAID["node1"])
+        helpers.pages[url("node2")] = json.dumps(ahead)
+        helpers.pages[url("node3")] = json.dumps({**SAID["node3"], "at": SAID["node1"]["at"]})
+        async with harness() as h:
+            notes = (await h.call("slow_ops", since="-3m")).get("notes", [])
+        assert any("Set the clocks right" in n for n in notes) is told
+        if told:
+            assert ("The clock of node2 is 40s ahead" in notes[0]) is (seconds > 0)
+
+    async def test_nothing_is_looked_for_with_no_discover(
+        self, harness: Make, helpers: FakeEndpoints, cli: FakeCli
+    ) -> None:
+        async with harness(discover_exporters=False) as h:
+            assert "--osd-helper-url" in await h.error("slow_ops")
+        assert cli.calls == [] and helpers.requests == []
+
+    async def test_a_known_helper_is_given_longer(
+        self, harness: Make, helpers: FakeEndpoints, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        del helpers.pages[url("node3")]
+        given: list[dict[str, float]] = []
+        async with harness() as h:
+            request = h.app.http.request
+
+            async def noted(method: str, to: str, **more: Any) -> httpx2.Response:
+                given[-1][to] = more["timeout"]
+                return await request(method, to, **more)
+
+            monkeypatch.setattr(h.app.http, "request", noted)
+            for _ in range(2):
+                given.append({})
+                await h.call("slow_ops")
+        short, long = slowops.PROBE_TIMEOUT, slowops.READ_TIMEOUT
+        assert given[0] == {url(host): short for host in HOSTS} and short < long
+        assert given[1] == {url("node1"): long, url("node2"): long, url("node3"): short}
 
     async def test_no_helper_anywhere(self, harness: Make, helpers: FakeEndpoints) -> None:
         for host in HOSTS:
@@ -325,3 +385,5 @@ class TestTool:
 def test_hosts_by_url() -> None:
     assert slowops.host_in("http://[fd00::5]:9942") == "fd00::5"
     assert slowops.host_in("http://node1:9942") == "node1"
+    assert slowops.host_in("http://[fd00::5]") == "fd00::5"
+    assert slowops.host_in("https://me:pw@node1/helper") == "node1"

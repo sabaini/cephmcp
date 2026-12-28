@@ -24,6 +24,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .render import fmt_bytes, sig
+
 SCALE = 2
 """Output pixels per layout unit: sharp on dense screens."""
 SUPER = 2
@@ -94,8 +96,6 @@ MAX_COLOURED = len(LIGHT.series)
 
 # ------------------------------------------------------------------ figures
 
-_IEC = ("B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB")
-
 
 def unit_of(series: str) -> str:
     """The unit a series name implies, as a key for formatting and grouping."""
@@ -113,31 +113,15 @@ def unit_of(series: str) -> str:
     return ""
 
 
-def _trim(value: float, digits: int = 3) -> str:
-    text = f"{value:.{digits}g}"
-    return text if "e" not in text else f"{value:.0f}"
-
-
 def fmt(value: float, unit: str) -> str:
     if unit in ("bytes", "bytes/s"):
-        n, i = abs(float(value)), 0
-        while n >= 1024 and i < len(_IEC) - 1:
-            n /= 1024
-            i += 1
-        text = f"{'-' if value < 0 else ''}{_trim(n)} {_IEC[i]}"
-        return text + "/s" if unit == "bytes/s" else text
-    if unit == "%":
-        return f"{_trim(value)}%"
-    if unit == "ms":
-        return f"{_trim(value)} ms"
-    if unit == "/s":
-        return f"{_trim(value)}/s"
-    return _trim(value)
+        return f"{fmt_bytes(value)}{unit.removeprefix('bytes')}"
+    return f"{sig(value)}{' ms' if unit == 'ms' else unit}"
 
 
 def nice_ticks(top: float, unit: str, count: int = 4) -> list[float]:
     """Round tick values from zero to at least `top`."""
-    if top <= 0:
+    if not 0 < top < math.inf:
         return [0.0, 1.0]
     base = 1.0
     if unit in ("bytes", "bytes/s"):
@@ -148,7 +132,7 @@ def nice_ticks(top: float, unit: str, count: int = 4) -> list[float]:
     power = 10 ** math.floor(math.log10(raw))
     step = next(m for m in (1, 2, 2.5, 5, 10) if m * power >= raw) * power * base
     # Rounded, so that 3 * 0.2 is 0.6 and not 0.6000000000000001.
-    ticks = [round(i * step, 10) for i in range(math.ceil(top / step - 1e-9) + 1)]
+    ticks = [float(f"{i * step:.12g}") for i in range(math.ceil(top / step - 1e-9) + 1)]
     return ticks if len(ticks) > 1 else [0.0, step]
 
 
@@ -176,7 +160,10 @@ _TIME_STEPS = (
 def time_ticks(start: float, end: float, most: int = 7) -> tuple[list[float], str]:
     """Tick times on round boundaries (UTC), and the strftime format for them."""
     span = max(end - start, 1.0)
-    step = next((s for s in _TIME_STEPS if span / s <= most), _TIME_STEPS[-1])
+    longest = _TIME_STEPS[-1]
+    step = next(
+        (s for s in _TIME_STEPS if span / s <= most), longest * math.ceil(span / longest / most)
+    )
     first = math.ceil(start / step) * step
     ticks = [first + i * step for i in range(int((end - first) // step) + 1)]
     if step >= 86400:
@@ -253,6 +240,8 @@ class Canvas:
         carry, drawing = 0.0, True
         for (x0, y0), (x1, y1) in itertools.pairwise(points):
             length = math.hypot(x1 - x0, y1 - y0)
+            if not math.isfinite(length):
+                continue
             at = 0.0
             while at < length:
                 left = (on if drawing else off) - carry
@@ -356,8 +345,10 @@ def spread(positions: list[float], least: float) -> list[float]:
     return out
 
 
-def _segments(points: list[tuple[float, float]], gap: float) -> list[list[tuple[float, float]]]:
+def _segments(points: list[tuple[float, float]]) -> list[list[tuple[float, float]]]:
     """Split a series where samples are missing, so that gaps stay gaps."""
+    steps = sorted(b[0] - a[0] for a, b in itertools.pairwise(points))
+    gap = 3.5 * steps[len(steps) // 2] if steps else math.inf
     out: list[list[tuple[float, float]]] = []
     for point in points:
         if out and point[0] - out[-1][-1][0] <= gap:
@@ -445,8 +436,6 @@ def line_chart(
             c.line([(left, y), (left + plot_width, y)], theme.warning, 1)
             c.text(left + plot_width + 8, label_y, mark.label, 11, theme.secondary, anchor="lm")
 
-        steps = sorted(b[0] - a[0] for ln in panel.lines for a, b in itertools.pairwise(ln.points))
-        gap_limit = 3.5 * steps[len(steps) // 2] if steps else float("inf")
         # Context first, so that the coloured lines lie on top.
         ordered = sorted(
             panel.lines, key=lambda ln: not (ln.context or (ln.entity or ln.name) not in colours)
@@ -460,7 +449,7 @@ def line_chart(
             if line.projected:
                 c.dashes([(x_at(t), y_at(v)) for t, v in line.points], colour, 2, 6, 5)
             else:
-                for segment in _segments(line.points, gap_limit):
+                for segment in _segments(line.points):
                     path = [(x_at(t), y_at(v)) for t, v in segment]
                     c.line(path, colour, 1.5 if context else 2)
             if line.points and not context:

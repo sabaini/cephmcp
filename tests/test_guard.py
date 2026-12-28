@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from typing import Any
 
 import anyio
 import mcp_types as types
 import pytest
-from conftest import FakeCli, rows
+from conftest import NO_ORCHESTRATOR, FakeCli, rows
 
 from cephmcp import guard
 from cephmcp.cli import build_parser, settings_from
@@ -400,6 +401,56 @@ class TestUndo:
         assert not same_thing(flag(["osd.1"]), flag(["osd.1"], "noin"))
         assert not same_thing(flag(["node1"]), flag(None)), "the cluster's flag is another one"
 
+    @pytest.mark.parametrize(
+        "option", ["mgr/dashboard/jwt_secret", "mgr/x/api-key", "rgw_keystone_admin_password"]
+    )
+    @pytest.mark.parametrize("old", ["old  Mark3r  x", "`Mark3r` 'y'", "--Mark3r=1, z"])
+    async def test_a_secret_is_put_back_and_never_shown(
+        self, harness: Any, cli: FakeCli, option: str, old: str
+    ) -> None:
+        """Only the journal's undo knows the value, and it knows all of it."""
+        cli.set_json("config dump", [{"section": "mgr", "name": option, "value": old}])
+        cli.responses[f"config get mgr {option}"] = old
+        change, back = (f"config set mgr {option} --value={v}" for v in ("new `Mark3r`  2", old))
+        script(cli, change, back)
+        async with harness(mode="admin") as h:
+            said = [
+                await h.raw("config_set", who="mgr", option=option, value="new `Mark3r`  2"),
+                await h.raw("change_log"),
+                await h.raw("change_log", change_id=1),
+                await h.raw("what_changed"),
+                await h.raw("change_undo", change_id=1),
+                await h.raw("change_log", change_id=2),
+            ]
+            entry = await h.call("change_log", change_id=1)
+        assert not any(failed or "Mark3r" in text for failed, text in said)
+        assert entry["commands"] == [f"ceph config set mgr {option} <redacted>"]
+        assert entry["undo_commands"] == entry["commands"]
+        assert cli.changes == [change, back], "as it was, to the last blank"
+
+    async def test_a_failed_undo_can_be_tried_again(self, harness: Any, cli: FakeCli) -> None:
+        script(cli, "osd set noout", "osd unset noout")
+        osd_dump(cli)
+        async with harness(mode="admin") as h:
+            await h.call("cluster_flags", action="set", flag="noout")
+            cli.fail("osd unset noout", "Error ETIMEDOUT: timed out", 110)
+            assert "ETIMEDOUT" in await h.error("change_undo", change_id=1)
+            log = rows(await h.call("change_log"))
+            assert log[0]["tool"] == "change_undo" and log[0]["outcome"].startswith("failed")
+            assert [r["undo"] for r in log] == ["nothing to undo", "available"]
+            cli.failures.pop("osd unset noout")
+            assert (await h.call("change_undo", change_id=1))["change"] == 3
+
+    async def test_nothing_is_undone_if_part_of_it_is_not_allowed(
+        self, harness: Any, cli: FakeCli
+    ) -> None:
+        async with harness(mode="admin", microceph_cmd=("microceph",)) as h:
+            store = await h.app.history.store()
+            steps = [["ceph", "osd", "unset", "noout"], ["microceph", "disk", "remove", "4"]]
+            store.log_change(h.clock.now, "x", "y", {}, [], steps, "c", "done")
+            assert "--allow-destructive" in await h.error("change_undo", change_id=1)
+        assert cli.changes == []
+
     async def test_undone_once_only(self, harness: Any, cli: FakeCli) -> None:
         script(cli, "osd pool set rbd size --val=2", "osd pool set rbd size --val=3")
         cli.set_json("osd pool get rbd size", {"size": 3})
@@ -565,6 +616,25 @@ def another_osd(cli: FakeCli) -> None:
     next(n for n in tree["nodes"] if n.get("name") == "cephmcp-3")["children"].append(7)
     cli.set_json("osd df tree", tree)
     cli.set_json("osd ok-to-stop 5 6 7", {**OK_56, "osds": [5, 6, 7]})
+
+
+def both_down(cli: FakeCli) -> None:
+    """Two of the three hosts can go into maintenance, and what is left of the
+    placement groups then shows it."""
+    microceph_lab(cli)
+    cli.set_json("osd ok-to-stop 3 4", {**OK_56, "osds": [3, 4]})
+    cli.responses["mon ok-to-stop cephmcp-2"] = ""
+
+    def enter(*osds: int) -> str:
+        set_osds(cli, osds, up=False)
+        pgs = cli.load("pg dump pgs_brief")
+        for pg in pgs["pg_stats"]:
+            pg["acting"] = [o for o in pg["acting"] if o not in osds]
+        cli.set_json("pg dump pgs_brief", pgs)
+        return "ok"
+
+    cli.microceph[ENTER_3] = lambda: enter(5, 6)  # type: ignore[assignment]
+    cli.microceph[ENTER_3.replace("-3", "-2")] = lambda: enter(3, 4)  # type: ignore[assignment]
 
 
 class TestMaintenance:
@@ -919,6 +989,266 @@ class TestMaintenance:
             message = await h.error("maintenance_enter", host="cephmcp-3")
             assert "microceph cluster maintenance enter" in message
             assert rows(await h.call("change_log"))[0]["outcome"].startswith("failed")
+
+    async def test_two_hosts_at_once(self, harness: Any, cli: FakeCli) -> None:
+        """Each may go while the other is there: only one of them does."""
+        both_down(cli)
+        results: list[dict[str, Any]] = []
+        async with harness(mode="admin", microceph_cmd=("microceph",)) as h:
+            codes = {
+                host: (await h.call("maintenance_enter", host=host))["confirm"]
+                for host in ("cephmcp-2", "cephmcp-3")
+            }
+            assert len(set(codes.values())) == 2
+
+            async def go(host: str) -> None:
+                results.append(
+                    await h.call("maintenance_enter", host=host, confirm=codes[host], wait=0)
+                )
+
+            async with anyio.create_task_group() as tg:
+                for host in codes:
+                    tg.start_soon(go, host)
+        assert sorted(r["applied"] for r in results) == [False, True]
+        refused = next(r for r in results if not r["applied"])
+        assert refused["status"] == "refused: taking this host down is not safe"
+        assert len(cli.changes) == 1
+
+    @pytest.mark.parametrize("mode", [None, "legacy"])
+    @pytest.mark.parametrize("second", ["cephmcp-2", "cephmcp-3"])
+    async def test_two_questions_at_once(
+        self, harness: Any, cli: FakeCli, mode: str | None, second: str
+    ) -> None:
+        """Both were put before either was answered, about the same host or two: a
+        yes is for the cluster as it was shown."""
+        both_down(cli)
+        asked: list[str] = []
+        both = anyio.Event()
+
+        async def yes(context: Any, params: Any) -> types.ElicitResult:
+            asked.append(params.message)
+            if len(asked) == 2:
+                both.set()
+            await both.wait()
+            return types.ElicitResult(action="accept", content={"approve": True})
+
+        options = {"elicitation_callback": yes, **({"mode": mode} if mode else {})}
+        texts: list[str] = []
+        async with harness(client=options, mode="admin", microceph_cmd=("microceph",)) as h:
+
+            async def go(host: str) -> None:
+                texts.append((await h.raw("maintenance_enter", host=host, wait=0))[1])
+
+            with anyio.fail_after(20):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(go, "cephmcp-3")
+                    tg.start_soon(go, second)
+        assert len(cli.changes) == 1, texts
+        assert sum('"applied":true' in text for text in texts) == 1
+
+    async def test_a_code_is_good_once(self, harness: Any, cli: FakeCli) -> None:
+        microceph_lab(cli)
+        async with harness(mode="admin", microceph_cmd=("microceph",)) as h:
+            code = (await h.call("maintenance_enter", host="cephmcp-3"))["confirm"]
+            await h.call("maintenance_enter", host="cephmcp-3", confirm=code)
+            await h.call("maintenance_exit", host="cephmcp-3")
+            # The cluster is as it was, and so is the plan: that was another yes.
+            again = await h.call("maintenance_enter", host="cephmcp-3", confirm=code)
+            assert again["status"] == "confirmation needed" and again["confirm"] == code
+            assert (await h.call("maintenance_enter", host="cephmcp-3", confirm=code))["applied"]
+        assert len(cli.changes) == 3
+
+    @pytest.mark.parametrize(("later", "applied"), [(29 * 60, True), (31 * 60, False)])
+    async def test_a_code_does_not_last(
+        self, harness: Any, cli: FakeCli, clock: Any, later: float, applied: bool
+    ) -> None:
+        microceph_lab(cli)
+        async with harness(mode="admin", microceph_cmd=("microceph",)) as h:
+            code = (await h.call("maintenance_enter", host="cephmcp-3"))["confirm"]
+            clock.now += later
+            again = await h.call("maintenance_enter", host="cephmcp-3", confirm=code)
+        assert again["applied"] is applied and len(cli.changes) == int(applied)
+
+    @pytest.mark.parametrize("mode", [None, "legacy"])
+    async def test_safe_only_by_the_time_it_is_done(
+        self, harness: Any, cli: FakeCli, mode: str | None
+    ) -> None:
+        """Unsafe when it was to be asked, so nobody was; safe a moment later."""
+        microceph_lab(cli)
+        cli.fail("mon ok-to-stop cephmcp-3", "Error EBUSY: not enough monitors", 16)
+        metadata = json.dumps(cli.load("mon metadata"))
+
+        def monitors() -> str:
+            if cli.calls.count("mon metadata") == 2:  # as the tool itself looks
+                cli.failures.pop("mon ok-to-stop cephmcp-3")
+            return metadata
+
+        cli.responses["mon metadata"] = monitors
+        operator = Operator()
+        options = {**operator.client, **({"mode": mode} if mode else {})}
+        async with harness(client=options, mode="admin", microceph_cmd=("microceph",)) as h:
+            message = await h.error("maintenance_enter", host="cephmcp-3", wait=0)
+            assert "has not been asked yet. Call the tool again" in message
+            assert operator.asked == [] and cli.changes == []
+            assert (await h.call("maintenance_enter", host="cephmcp-3", wait=0))["applied"]
+        assert len(operator.asked) == 1
+
+    async def test_forced(self, harness: Any, cli: FakeCli) -> None:
+        """With --allow-destructive: asked all the same, and told what it does."""
+        microceph_lab(cli)
+        cli.fail("mon ok-to-stop cephmcp-3", "Error EBUSY: not enough monitors", 16)
+        cli.microceph[f"{ENTER_3} --ignore-check"] = cli.microceph.pop(ENTER_3)
+        operator = Operator()
+        options = {"microceph_cmd": ("microceph",), "allow_destructive": True}
+        async with harness(client=operator.client, mode="admin", **options) as h:
+            assert (await h.call("maintenance_enter", host="cephmcp-3"))["applied"] is False
+            assert operator.asked == []
+            done = await h.call("maintenance_enter", host="cephmcp-3", force=True, wait=0)
+            assert done["applied"] is True
+        (question,) = operator.asked
+        assert "Assessment: unsafe." in question and "--ignore-check" in question
+        assert cli.changes == [f"microceph {ENTER_3} --ignore-check"]
+        async with harness(mode="admin", **options) as h:
+            set_osds(cli, (5, 6), up=True)
+            plan = await h.call("maintenance_enter", host="cephmcp-3", force=True)
+            assert plan["applied"] is False and plan["assessment"] == "unsafe"
+            # The code is for the forced plan, and force has to be given with it.
+            out = await h.call("maintenance_enter", host="cephmcp-3", confirm=plan["confirm"])
+            assert out["status"].startswith("refused")
+
+    @pytest.mark.parametrize("answer", ["Error EINVAL: bad", "Error ENOENT: osd.6 does not exist"])
+    async def test_no_opinion_of_ceph_is_no_consent(
+        self, harness: Any, cli: FakeCli, answer: str
+    ) -> None:
+        microceph_lab(cli)
+        cli.fail("osd ok-to-stop 5 6", answer, 22)
+        async with harness(mode="admin", microceph_cmd=("microceph",), approval="off") as h:
+            out = await h.call("maintenance_enter", host="cephmcp-3")
+        assert out["applied"] is False and any(answer[-8:] in r for r in out["reasons"])
+        assert cli.changes == []
+
+    @pytest.mark.parametrize(
+        ("answer", "message"),
+        [
+            ((110, "Error ETIMEDOUT: timed out"), "ETIMEDOUT"),
+            (
+                {"backend": "cephadm", "available": False, "reason": "no ssh key"},
+                "cephadm manages this cluster but is not available now: no ssh key",
+            ),
+        ],
+    )
+    async def test_an_orchestrator_that_does_not_answer_is_not_none(
+        self, harness: Any, cli: FakeCli, answer: Any, message: str
+    ) -> None:
+        cli.use("microceph")
+        cli.set_json("osd ok-to-stop 5 6", OK_56)
+        script(cli, "mon ok-to-stop cephmcp-3")
+        if isinstance(answer, tuple):
+            cli.fail("orch status", answer[1], answer[0])
+        else:
+            cli.set_json("orch status", answer)
+        async with harness(mode="admin", approval="off") as h:
+            for tool in ("maintenance_enter", "maintenance_exit"):
+                assert message in await h.error(tool, host="cephmcp-3")
+            # Nor is the answer kept: the next one counts.
+            cli.fail("orch status", NO_ORCHESTRATOR)
+            script(cli, "osd set-group noout cephmcp-3")
+            done = await h.call("maintenance_enter", host="cephmcp-3")
+            assert done["managed_by"] == "no orchestrator"
+        assert cli.changes == ["osd set-group noout cephmcp-3"]
+
+    async def test_leaving_with_cephadm(self, harness: Any, cli: FakeCli) -> None:
+        cli.use("microceph")
+        cli.set_json("orch status", {"available": True, "backend": "cephadm"})
+        leave = "orch host maintenance exit cephmcp-3"
+        cli.fail(leave, "Error EINVAL: Host cephmcp-3 is not in maintenance mode", 22)
+        async with harness(mode="admin") as h:
+            assert "is not in maintenance mode" in await h.error(
+                "maintenance_exit", host="cephmcp-3"
+            )
+            entry = rows(await h.call("change_log"))[0]
+            assert entry["tool"] == "maintenance_exit" and "EINVAL" in entry["outcome"]
+            cli.failures.pop(leave)
+            cli.responses[leave] = "Ceph cluster f on cephmcp-3 has exited maintenance mode"
+            back = await h.call("maintenance_exit", host="cephmcp-3")
+            assert back["managed_by"] == "cephadm" and back["ran"] == [f"ceph {leave}"]
+            assert back["status"] == "cephmcp-3 is back in service: all PGs active+clean"
+
+    async def test_leaving_while_it_recovers(self, harness: Any, cli: FakeCli, clock: Any) -> None:
+        microceph_lab(cli)
+        cli.microceph[EXIT_3] = "ok"
+        status = cli.load("status")
+        status["pgmap"]["pgs_by_state"] = [
+            {"state_name": "active+clean+scrubbing", "count": 100},
+            {"state_name": "active+recovering+degraded", "count": 61},
+        ]
+        cli.set_json("status", status)
+        dump = cli.load("osd dump")
+        cli.set_json("osd dump", {**dump, "flags_set": [*dump["flags_set"], "noout"]})
+        started = clock.now
+        async with harness(mode="admin", microceph_cmd=("microceph",)) as h:
+            back = await h.call("maintenance_exit", host="cephmcp-3", wait=30)
+        assert back["status"].startswith(
+            "cephmcp-3 is back; recovery is still running (61 PGs not clean)"
+        )
+        assert back["verified"]["waited_s"] == clock.now - started == 30
+        assert "noout flag is still set" in back["notes"][0]
+
+    async def test_leaving_when_the_cluster_goes_silent(
+        self, harness: Any, cli: FakeCli, clock: Any
+    ) -> None:
+        microceph_lab(cli)
+
+        def leave() -> str:
+            cli.fail("status", "Error ETIMEDOUT: timed out", 110)
+            return "ok"
+
+        cli.microceph[EXIT_3] = leave  # type: ignore[assignment]
+        started = clock.now
+        async with harness(mode="admin", microceph_cmd=("microceph",)) as h:
+            back = await h.call("maintenance_exit", host="cephmcp-3", wait=9)
+        assert back["applied"] is True and back["change"] == 1
+        assert back["status"].startswith("applied, but the result could not be verified")
+        assert clock.now - started == 9
+
+    async def test_a_slow_cluster_takes_from_the_time_to_wait(
+        self, harness: Any, cli: FakeCli, clock: Any
+    ) -> None:
+        microceph_lab(cli)
+        cli.microceph[ENTER_3] = "ok"
+        status = json.dumps(cli.load("status"))
+        started = clock.now
+
+        def slow() -> str:
+            if any(c.startswith("microceph cluster maintenance") for c in cli.calls):
+                clock.now += 20
+            return status
+
+        cli.responses["status"] = slow
+        async with harness(mode="admin", microceph_cmd=("microceph",), approval="off") as h:
+            done = await h.call("maintenance_enter", host="cephmcp-3", wait=60)
+        assert "2 of the host's OSDs are still up after" in done["status"]
+        assert clock.now - started <= 60 + 20 + 3
+
+    async def test_a_change_counts_without_the_journal(
+        self, harness: Any, cli: FakeCli, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """What was done to the cluster is told, even if it can't be put on record."""
+        microceph_lab(cli)
+
+        def broken(*args: Any, **kwargs: Any) -> int:
+            raise sqlite3.OperationalError("database or disk is full")
+
+        async with harness(mode="admin", microceph_cmd=("microceph",), approval="off") as h:
+            monkeypatch.setattr("cephmcp.history.Store.log_change", broken)
+            monkeypatch.setattr("cephmcp.history.Store.changes", broken)
+            done = await h.call("maintenance_enter", host="cephmcp-3")
+            assert done["applied"] is True and done.get("change") is None
+            back = await h.call("maintenance_exit", host="cephmcp-3")
+            assert back["applied"] is True
+            script(cli, "osd set noscrub")
+            assert (await h.call("cluster_flags", action="set", flag="noscrub"))["ran"]
+        assert cli.changes == [f"microceph {ENTER_3}", f"microceph {EXIT_3}", "osd set noscrub"]
 
     async def test_arguments(self, harness: Any, cli: FakeCli) -> None:
         cli.use("microceph")

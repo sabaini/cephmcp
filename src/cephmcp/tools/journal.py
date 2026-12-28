@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Annotated, Any
 
 from anyio import Lock
@@ -12,8 +13,7 @@ from .. import guard, timeline
 from ..app import App, UsageError
 from ..ceph import CephError
 from ..history import Change
-from ..policy import classify_microceph
-from ..redact import redact_text
+from ..redact import command_line
 from ..render import compact, table
 from .history import window
 
@@ -24,15 +24,38 @@ SUBJECT = ("pool", "name", "osd", "who", "option", "flag", "host")
 def targets(change: Change) -> set[str]:
     """The OSDs and hosts that a flag was changed for; none: the whole cluster."""
     names = [str(t) for t in change.arguments.get("targets") or []]
-    return {f"osd.{name}" if name.isdigit() else name for name in names}
+    return {f"osd.{name}" if name.isdecimal() else name for name in names}
+
+
+def noout_for(change: Change) -> set[str] | None:
+    """Whom a change sets or clears noout for, empty for the whole cluster; None
+    if it doesn't."""
+    if change.tool == "maintenance_enter":
+        return {str(change.arguments.get("host"))}
+    if change.tool == "cluster_flags" and change.arguments.get("flag") == "noout":
+        return targets(change)
+    return None
+
+
+def whole_pool(change: Change) -> str | None:
+    """The pool that a change created or deleted."""
+    if change.tool not in ("pool_create", "pool_delete"):
+        return None
+    return change.arguments.get("name") or change.arguments.get("pool")
 
 
 def same_thing(one: Change, other: Change) -> bool:
     """Whether two changes are about the same thing, in part at least: undoing
     the first would then undo some of the second as well."""
-    if one.tool != other.tool or any(
-        str(one.arguments.get(k)) != str(other.arguments.get(k)) for k in SUBJECT
-    ):
+    if one.tool != other.tool:
+        mine, others = noout_for(one), noout_for(other)
+        if mine is not None and others is not None:
+            # Of the whole cluster it is what a host in maintenance relies on, too.
+            return not mine or not others or bool(mine & others)
+        pool = whole_pool(other)
+        # A pool that was created anew isn't the one that was changed.
+        return pool is not None and pool == one.arguments.get("pool")
+    if any(str(one.arguments.get(k)) != str(other.arguments.get(k)) for k in SUBJECT):
         return False
     mine, others = targets(one), targets(other)
     # A flag of the whole cluster is another one than that of a single host.
@@ -42,8 +65,8 @@ def same_thing(one: Change, other: Change) -> bool:
 def register(server: MCPServer, app: App) -> None:
     history = app.history
 
-    def shown(command: str) -> str:
-        return command if app.settings.allow_secrets else redact_text(command)
+    def shown(step: Sequence[str]) -> str:
+        return command_line(step, secrets=app.settings.allow_secrets)
 
     def undo_state(change: Change) -> str:
         if change.undone_by:
@@ -82,13 +105,14 @@ def register(server: MCPServer, app: App) -> None:
                     "change": change.id,
                     "time": timeline.fmt_time(change.ts),
                     "tool": change.tool,
-                    "summary": shown(change.summary),
-                    "outcome": shown(change.outcome),
+                    "summary": app.scrub(change.summary),
+                    "outcome": app.scrub(change.outcome),
                     "client": change.client,
                     "arguments": change.arguments,
-                    "commands": [shown(c) for c in change.commands],
+                    # Older entries have the secrets that were in them.
+                    "commands": [shown(c.split(" ")) for c in change.commands],
                     "undo": undo_state(change),
-                    "undo_commands": [shown(" ".join(step)) for step in change.undo],
+                    "undo_commands": [shown(step) for step in change.undo],
                 }
             )
         start, end = window(since, "now", app.clock())
@@ -98,8 +122,8 @@ def register(server: MCPServer, app: App) -> None:
                 "change": c.id,
                 "time": timeline.fmt_time(c.ts),
                 "tool": c.tool,
-                "summary": shown(c.summary),
-                "outcome": shown(c.outcome),
+                "summary": app.scrub(c.summary),
+                "outcome": app.scrub(c.outcome),
                 "undo": undo_state(c),
                 "client": c.client or None,
             }
@@ -155,7 +179,7 @@ def register(server: MCPServer, app: App) -> None:
                 )
             later = [
                 c
-                for c in await history.call(store.changes_since, change.id, change.tool)
+                for c in await history.call(store.changes_since, change.id)
                 if c.outcome == "done"
                 and not c.undone_by
                 and not c.undoes
@@ -166,21 +190,23 @@ def register(server: MCPServer, app: App) -> None:
                     f"change {later[0].id} was made later to the same thing ({later[0].summary}); "
                     "undo that one first"
                 )
-            ran = []
+            ran: list[Sequence[str]] = []
             outputs = []
             client = guard.client_name(ctx)
             summary = f"undo of change {change_id}: {change.summary}"
+            # All of it or nothing, as far as that is known beforehand.
+            for tool, *args in change.undo:
+                if tool == "microceph":
+                    app.policy.check_microceph(args)
+                else:
+                    await app.policy.check_ceph(args)
             try:
                 for step in change.undo:
-                    tool, args = step[0], list(step[1:])
-                    ran.append(" ".join(step))
-                    if tool == "microceph":
-                        verdict = classify_microceph(args)
-                        app.policy.require(verdict.level, f"`microceph {verdict.command}`")
-                        result = await app.microceph.run(args, timeout=600)
+                    ran.append(step)
+                    if step[0] == "microceph":
+                        result = await app.microceph.run(step[1:], timeout=600)
                     else:
-                        await app.policy.check_ceph(args)
-                        result = await app.ceph.run(args, timeout=300)
+                        result = await app.ceph.run(step[1:], timeout=300)
                     output = (result.stdout.strip() + "\n" + result.stderr.strip()).strip()
                     if output:
                         outputs.append(output)
@@ -188,18 +214,22 @@ def register(server: MCPServer, app: App) -> None:
                 await app.journal(
                     "change_undo",
                     summary,
-                    commands=ran,
-                    outcome=f"failed: {str(exc)[:300]}",
+                    commands=[command_line(step) for step in ran],
+                    outcome=f"failed: {exc}",
                     client=client,
                 )
                 raise
             number = await app.journal(
-                "change_undo", summary, commands=ran, client=client, undoes=change_id
+                "change_undo",
+                summary,
+                commands=[command_line(step) for step in ran],
+                client=client,
+                undoes=change_id,
             )
         return compact(
             {
                 "undone": change_id,
-                "ran": [shown(c) for c in ran],
+                "ran": [shown(step) for step in ran],
                 "output": "\n".join(outputs) or None,
                 "change": number,
             }

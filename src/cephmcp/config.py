@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shlex
 from collections.abc import Mapping
@@ -12,6 +13,9 @@ Mode = Literal["read-only", "admin"]
 Approval = Literal["auto", "required", "off"]
 
 ENV_PREFIX = "CEPHMCP_"
+_FLAGS = {"1": True, "true": True, "yes": True, "on": True} | dict.fromkeys(
+    ("0", "false", "no", "off"), False
+)
 
 
 @dataclass(frozen=True)
@@ -84,7 +88,11 @@ class Settings:
 
 
 def _flag(value: str) -> bool:
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+    word = value.strip().lower()
+    if word not in _FLAGS:
+        # Taking it for a no would switch off TLS verification for a typo.
+        raise ValueError("expected yes or no")
+    return _FLAGS[word]
 
 
 def _argv(value: str) -> tuple[str, ...]:
@@ -126,6 +134,8 @@ _ENV = {
     "HISTORY_DAYS": ("history_days", float),
     "HISTORY_MAX_OSDS": ("history_max_osds", int),
 }
+_NOT_SETTINGS = {"AUTH_TOKEN", "LAB_CMD"}
+"""Read elsewhere: by the HTTP transport and by the tests against a live cluster."""
 
 
 def default_state_dir(environ: Mapping[str, str] | None = None) -> str:
@@ -152,6 +162,13 @@ def env_values(environ: Mapping[str, str] | None = None) -> dict[str, object]:
     return values
 
 
+def unknown_env(environ: Mapping[str, str] | None = None) -> list[str]:
+    """CEPHMCP_* variables that mean nothing: most likely misspelt."""
+    known = {ENV_PREFIX + suffix for suffix in _ENV.keys() | _NOT_SETTINGS}
+    environ = os.environ if environ is None else environ
+    return sorted(name for name in environ if name.startswith(ENV_PREFIX) and name not in known)
+
+
 def validate(settings: Settings) -> Settings:
     if settings.mode not in ("read-only", "admin"):
         raise ValueError(f"mode must be 'read-only' or 'admin', not {settings.mode!r}")
@@ -159,12 +176,18 @@ def validate(settings: Settings) -> Settings:
         raise ValueError(f"approval must be auto, required or off, not {settings.approval!r}")
     if settings.allow_destructive and not settings.admin:
         raise ValueError("allow-destructive requires mode 'admin'")
-    if settings.command_timeout <= 0 or settings.http_timeout <= 0:
-        raise ValueError("timeouts must be positive")
-    if settings.record_interval < 5:
+    for timeout in (settings.command_timeout, settings.http_timeout, settings.connect_timeout):
+        if not 0 < timeout < math.inf:
+            raise ValueError("timeouts must be positive")
+    for port in (settings.ceph_exporter_port, settings.osd_helper_port):
+        if not 1 <= port <= 65535:
+            raise ValueError(f"{port} is not a port: they go from 1 to 65535")
+    if not 5 <= settings.record_interval < math.inf:
         raise ValueError("record-interval must be at least 5 seconds")
-    if settings.history_days < 1:
+    if not 1 <= settings.history_days < math.inf:
         raise ValueError("history-days must be at least 1")
+    if settings.history_max_osds < 0:
+        raise ValueError("history-max-osds must not be negative")
     if settings.max_output_chars < 1000:
         raise ValueError("max-output-chars must be at least 1000")
     return settings

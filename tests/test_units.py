@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+import pytest
 from conftest import fixture
 
 from cephmcp import promtext, render
@@ -42,6 +43,28 @@ class TestPromtext:
         assert metrics["c"].samples[0].value == -math.inf
         assert "broken" not in metrics and "d" not in metrics
 
+    def test_white_space_where_it_may_be(self) -> None:
+        metrics = promtext.parse(
+            "#  TYPE  t   gauge\n"
+            "  t\t1\n"
+            't {a = "1" , b="2",}\t2 1700000000\r\n'
+            "t{}3\n"
+            't{a="\\\\",  b="}"}\t4\n'
+        )
+        t = metrics["t"]
+        assert list(metrics) == ["t"] and t.type == "gauge"
+        assert [(dict(s.labels), s.value) for s in t.samples] == [
+            ({}, 1),
+            ({"a": "1", "b": "2"}, 2),
+            ({}, 3),
+            ({"a": "\\", "b": "}"}, 4),
+        ]
+
+    def test_lines_that_say_nothing_are_skipped(self) -> None:
+        junk = ['m{a="1"', 'm{a="1}  2', "m one", "m", '{a="1"} 1', "<html>", "# TYPE", "# HELP m"]
+        assert promtext.parse("\n".join(junk)) == {}
+        assert promtext.parse("\n".join([*junk, "m 1"]))["m"].samples[0].value == 1
+
     def test_histogram_series_inherit_family_type(self) -> None:
         metrics = promtext.parse('# TYPE h histogram\nh_bucket{le="1"} 2\nh_sum 3\nh_count 2\n')
         assert {m.type for m in metrics.values()} == {"histogram"}
@@ -65,6 +88,30 @@ class TestRender:
         assert render.fmt_bytes(32199671808) == "30 GiB"
         assert render.fmt_bytes(None) is None
         assert render.fmt_rate(1048576) == "1 MiB/s"
+
+    @pytest.mark.parametrize(
+        ("value", "text"),
+        [
+            (999.9, "999 B"), (1023, "1023 B"), (1023.9 * 1024, "1024 KiB"),
+            (1020 * 2**30, "1020 GiB"), (2**80, "1048576 EiB"), (-1536, "-1.5 KiB"),
+            (math.inf, None), (math.nan, None), (None, None),
+        ],
+    )  # fmt: skip
+    def test_fmt_bytes_at_the_edges(self, value: float | None, text: str | None) -> None:
+        assert render.fmt_bytes(value) == text
+
+    def test_sig_never_writes_powers_of_ten_for_large_numbers(self) -> None:
+        shown = [render.sig(v) for v in (1500, 999.99, 12.345, 0.001234, 0.00001234, 0)]
+        assert shown == ["1500", "1000", "12.3", "0.00123", "1.23e-05", "0"]
+
+    def test_pct(self) -> None:
+        assert render.pct(1, 3) == 33.3
+        for part, whole in ((None, 1), (1, 0), (1, None), (math.nan, 1), (math.inf, 1)):
+            assert render.pct(part, whole) is None
+
+    def test_dumps_is_always_json(self) -> None:
+        said = render.dumps({"a": math.nan, "b": [math.inf, {"c": -math.inf}, 1.5], "d": "NaN"})
+        assert said == '{"a":null,"b":[null,{"c":null},1.5],"d":"NaN"}'
 
     def test_table_drops_empty_columns_and_rounds(self) -> None:
         table = render.table([{"a": 1.23456, "b": None}, {"a": 2.0, "b": None, "c": "x"}])

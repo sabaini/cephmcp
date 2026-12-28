@@ -13,6 +13,7 @@ from .. import timeline
 from ..app import App, UsageError
 from ..render import compact, limited, num, pct, table
 from ..slowops import (
+    MOST_SKEW,
     WAY,
     Cause,
     End,
@@ -22,10 +23,11 @@ from ..slowops import (
     Records,
     Waits,
     by_osd,
+    causes_of,
     ends,
     host_in,
 )
-from .history import window
+from .common import window
 
 _CLIENT = re.compile(r"client\.\d{1,20}")
 MOST_SUMMARY = 10
@@ -115,14 +117,23 @@ def client_rows(ops: list[Operation]) -> list[dict[str, Any]]:
 
 
 def notes_on(answers: list[HostAnswer]) -> list[str]:
+    notes = []
     silent = [a for a in answers if a.problem]
-    if not silent:
-        return []
-    names = ", ".join(a.host or a.url for a in silent[:8]) + (", ..." if len(silent) > 8 else "")
-    return [
-        f"{len(silent)} of {len(answers)} hosts told nothing ({names}: {silent[0].problem}). "
-        "Operations of their OSDs are missing, and copies stored there can't be told apart."
-    ]
+    if silent:
+        names = ", ".join(a.host or a.url for a in silent[:8])
+        names += ", ..." if len(silent) > 8 else ""
+        notes.append(
+            f"{len(silent)} of {len(answers)} hosts told nothing ({names}: {silent[0].problem}). "
+            "Operations of their OSDs are missing, and copies stored there can't be told apart."
+        )
+    clocks = sorted((a for a in answers if not a.problem), key=lambda a: a.ahead)
+    if clocks and (apart := clocks[-1].ahead - clocks[0].ahead) > MOST_SKEW:
+        notes.append(
+            f"The clock of {clocks[-1].host} is {apart:.0f}s ahead of that of {clocks[0].host}: "
+            "an operation and its copies are hard to compare then, so on_the_way may be wrong "
+            "for them. Set the clocks right (chrony, NTP)."
+        )
+    return notes
 
 
 def register(server: MCPServer, app: App) -> None:
@@ -182,7 +193,12 @@ def register(server: MCPServer, app: App) -> None:
         answers = await helpers.read()
         told = [a for a in answers if not a.problem]
         if not told:
-            why = f" ({answers[0].host or answers[0].url}: {answers[0].problem})" if answers else ""
+            if answers:
+                why = f" ({answers[0].host or answers[0].url}: {answers[0].problem})"
+            elif not app.settings.discover_exporters:
+                why = " (they aren't looked for with --no-discover: name them, --osd-helper-url)"
+            else:
+                why = ""
             raise UsageError(
                 f"No OSD host gives its operations{why}. This needs the stordash helper on the "
                 "OSD hosts (helper/install.sh in stordash), which names this server's address."
@@ -197,7 +213,7 @@ def register(server: MCPServer, app: App) -> None:
             if op.what != "copy" and start <= op.at + op.ms / 1000 and op.at <= end
             if op.ms >= at_least_ms
         ]
-        waits, causes = by_osd(ops, records)
+        causes, likely = causes_of(ops, records)
         chosen = [
             op
             for op in ops
@@ -205,8 +221,7 @@ def register(server: MCPServer, app: App) -> None:
             and (client is None or op.client == client)
             and (osd is None or osd == op.osd or osd in op.copies_on)
         ]
-        if len(chosen) != len(ops):
-            waits, _ = by_osd(chosen, records)
+        waits = by_osd(chosen, causes, likely)
         chosen.sort(key=lambda op: -op.ms)
         images = Counter(op.image for op in chosen if op.image)
         out: dict[str, Any] = {

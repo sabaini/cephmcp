@@ -69,13 +69,23 @@ class Osd:
 class Rule:
     id: int
     name: str
-    root: str | None
-    device_class: str | None
+    takes: tuple[tuple[str | None, str | None], ...]
+    """(CRUSH root, device class) of each part of the cluster it places copies in."""
     failure_domain: str
     """Bucket type across which copies are spread: 'osd', 'host', 'rack', ..."""
     simple: bool
     """False for rules with several take or choose steps, which the weight
     model only approximates."""
+
+    @property
+    def by_class(self) -> bool:
+        return all(device_class for _, device_class in self.takes)
+
+    def takes_from(self, osd: Osd) -> bool:
+        return any(
+            (not root or osd.under(root)) and (not device_class or osd.device_class == device_class)
+            for root, device_class in self.takes
+        )
 
 
 @dataclass(frozen=True)
@@ -95,7 +105,6 @@ class Pool:
     max_avail: int | None = None
     applications: tuple[str, ...] = ()
     autoscale: str | None = None
-    flags: tuple[str, ...] = ()
     quota_bytes: int = 0
     quota_objects: int = 0
     objects: int = 0
@@ -153,17 +162,12 @@ class Topology:
 
     def eligible(self, rule: Rule | None, exclude: Collection[int] = ()) -> list[Osd]:
         """OSDs a rule can place data on: in, weighted, under its root, of its class."""
-        out = []
-        for osd in self.osds.values():
-            if osd.id in exclude or not osd.in_ or osd.weight <= 0:
-                continue
-            if rule is not None:
-                if rule.root and not osd.under(rule.root):
-                    continue
-                if rule.device_class and osd.device_class != rule.device_class:
-                    continue
-            out.append(osd)
-        return out
+        return [
+            osd
+            for osd in self.osds.values()
+            if osd.id not in exclude and osd.in_ and osd.weight > 0
+            if rule is None or rule.takes_from(osd)
+        ]
 
     def domains(self, rule: Rule | None, exclude: Collection[int] = ()) -> dict[str, list[Osd]]:
         """Failure domain -> eligible OSDs in it."""
@@ -249,15 +253,22 @@ class Topology:
                 shares[osd.id] = copies[name] * osd.weight / weights[name] if weights[name] else 0.0
         return shares
 
-    def expected_bytes(self) -> dict[int, float]:
-        """OSD id -> the pool data the model expects on it."""
+    def copy_bytes(self) -> dict[int, float]:
+        """Pool id -> the size of one copy (or one shard) of all its data. A
+        pool that can't place every copy has fewer than its size says."""
+        return {
+            pool.id: pool.raw_used / (self.placeable(pool) or pool.size)
+            for pool in self.pools.values()
+            if pool.raw_used and pool.size
+        }
+
+    def expected_bytes(self, copy_bytes: Mapping[int, float] | None = None) -> dict[int, float]:
+        """OSD id -> the pool data the model expects on it. After a change the
+        size of a copy is that from before: only the cluster as it is has data."""
         out = dict.fromkeys(self.osds, 0.0)
-        for pool in self.pools.values():
-            if not pool.raw_used or not pool.size:
-                continue
-            per_copy = pool.raw_used / pool.size
-            for osd_id, share in self.shares(pool).items():
-                out[osd_id] += share * per_copy
+        for pool_id, size in (self.copy_bytes() if copy_bytes is None else copy_bytes).items():
+            for osd_id, share in self.shares(self.pools[pool_id]).items():
+                out[osd_id] += share * size
         return out
 
     def placeable(self, pool: Pool) -> int:
@@ -282,7 +293,7 @@ class Topology:
             # A PG with enough copies counts as serving I/O even if it is peering
             # at this moment: the question is what the outage itself takes away.
             was_active = len(acting) >= pool.min_size
-            if "active" not in str(pg.get("state", "")):
+            if not is_active(pg.get("state")):
                 stats.already_inactive += 1
             if len(alive) == len(acting):
                 continue
@@ -328,10 +339,18 @@ class Outage:
         return sum(getattr(p, what) for p in self.pools.values())
 
 
+def is_active(state: str | None) -> bool:
+    return "active" in (state or "").split("+")
+
+
+_AT_WORK = {"scrubbing", "deep", "snaptrim", "snaptrim_wait"}
+
+
 def is_clean(state: str | None) -> bool:
     """Whether a PG in this state serves I/O and has all its copies where they
-    belong. It may be busy beside that: active+clean+scrubbing+deep, +snaptrim."""
-    return {"active", "clean"} <= set((state or "").split("+"))
+    belong. It may be busy beside that (active+clean+scrubbing+deep), but not
+    stale or inconsistent."""
+    return set((state or "").split("+")) - _AT_WORK == {"active", "clean"}
 
 
 def _pool_of(pgid: str) -> int:
@@ -344,25 +363,19 @@ def _pool_of(pgid: str) -> int:
 
 def parse_rule(rule: Mapping[str, Any]) -> Rule:
     steps = rule.get("steps") or []
-    takes = [s for s in steps if s.get("op") == "take"]
+    takes = []
+    for step in steps:
+        if step.get("op") == "take":
+            root, _, device_class = str(step.get("item_name") or "").partition("~")
+            takes.append((root or None, device_class or None))
     chooses = [s for s in steps if s.get("op") in _CHOOSE_OPS]
-    root, device_class = None, None
-    if takes:
-        root, _, device_class = str(takes[0].get("item_name") or "").partition("~")
-    leaf = [s for s in chooses if str(s.get("op", "")).startswith("chooseleaf")]
-    if leaf:
-        domain = leaf[-1].get("type")
-    elif chooses:
-        # `choose host, then choose 1 osd` spreads across hosts as well.
-        spreading = [s for s in chooses if s.get("num") != 1]
-        domain = (spreading[-1] if spreading else chooses[0]).get("type")
-    else:
-        domain = "osd"
+    # `choose rack, then 1 host in each, then 1 osd` spreads copies across racks.
+    spreading = [s for s in chooses if s.get("num") != 1] or chooses[:1]
+    domain = spreading[-1].get("type") if spreading else None
     return Rule(
         id=int(rule.get("rule_id", -1)),
         name=str(rule.get("rule_name", "")),
-        root=root or None,
-        device_class=device_class or None,
+        takes=tuple(takes) or ((None, None),),
         failure_domain=str(domain or "osd"),
         simple=len(takes) == 1 and len(chooses) == 1,
     )
@@ -438,7 +451,6 @@ def build(
             max_avail=use.get("max_avail"),
             applications=tuple((p.get("application_metadata") or {}).keys()),
             autoscale=p.get("pg_autoscale_mode"),
-            flags=tuple(str(p.get("flags_names") or "").split(",")),
             quota_bytes=int(p.get("quota_max_bytes") or 0),
             quota_objects=int(p.get("quota_max_objects") or 0),
             objects=int(use.get("objects") or 0),

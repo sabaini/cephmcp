@@ -9,6 +9,10 @@ from typing import Any
 import pytest
 from conftest import FakeCli, Harness, fixture, rows
 
+from cephmcp.app import UsageError
+from cephmcp.tools import raw
+from cephmcp.tools.common import END_OF_TIME, parse_time, window
+
 pytestmark = pytest.mark.anyio
 
 READ_TOOLS = {
@@ -55,6 +59,44 @@ ADMIN_TOOLS = {
 KEY = "AQ" + "B" * 36 + "=="
 
 Make = Callable[..., Harness]
+NOW = 1_800_000_000.0
+
+
+class TestTimes:
+    @pytest.mark.parametrize(
+        ("said", "when"),
+        [
+            ("", NOW),
+            (" now ", NOW),
+            ("-90s", NOW - 90),
+            ("-15m", NOW - 900),
+            ("-1.5h", NOW - 5400),
+            ("-2d", NOW - 172800),
+            ("-1w", NOW - 604800),
+            ("1794412800", 1794412800.0),
+            ("0", 0.0),
+            ("2026-11-11T16:00:00Z", 1794412800.0),
+            ("2026-11-11T17:00:00+01:00", 1794412800.0),
+        ],
+    )
+    async def test_what_is_understood(self, said: str, when: float) -> None:
+        assert parse_time(said, NOW) == when
+
+    @pytest.mark.parametrize(
+        "said",
+        ["yesterday", "15m", "-15", "-15y", "nan", "inf", "-inf", "1e300", str(END_OF_TIME),
+         "-9999w", "1969-12-31T00:00:00Z", "2026-13-01T00:00:00Z", "x" * 5000],
+    )  # fmt: skip
+    async def test_what_is_no_time(self, said: str) -> None:
+        with pytest.raises(UsageError, match="is no time") as refused:
+            parse_time(said, NOW)
+        assert len(str(refused.value)) < 250
+
+    async def test_the_start_comes_first(self) -> None:
+        assert window("-1h", "now", NOW) == (NOW - 3600, NOW)
+        for start, end in (("now", "-1h"), ("now", "now")):
+            with pytest.raises(UsageError, match="start must be before the end"):
+                window(start, end, NOW)
 
 
 class TestRegistration:
@@ -167,9 +209,9 @@ class TestCluster:
         async with harness() as h:
             daemons = await h.call("daemon_list")
             overview = await h.call("cluster_status")
-        assert daemons["other_services"] == {
-            "rgw": [{"name": "radosgw.gateway", "host": "node2", "frontend": "beast port=8080"}]
-        }
+        assert rows(daemons["other_services"]["rgw"]) == [
+            {"name": "radosgw.gateway", "host": "node2", "frontend": "beast port=8080"}
+        ]
         assert overview["services"] == {"rgw": 1}
 
     async def test_cluster_log_returns_the_most_recent_entries(self, harness: Make) -> None:
@@ -298,10 +340,40 @@ class TestStorage:
             by_osd = await h.call("pg_list", osd=0)
             by_pool = await h.call("pg_list", pool="testpool", limit=2)
             stuck_out = await h.call("pg_list", stuck="inactive")
-        assert by_osd["count"] == 4
+        assert by_osd["count"] == 2  # the answer in the test has two of other OSDs as well
         assert len(by_pool["rows"]) == 2 and "truncated" in by_pool
         assert stuck_out["count"] == 3
         assert "pg ls-by-osd osd.0" in cli.calls and "pg ls-by-pool testpool" in cli.calls
+
+    async def test_pg_list_filters_go_together(self, harness: Make, cli: FakeCli) -> None:
+        def pg(pgid: str, state: str, acting: list[int]) -> dict[str, Any]:
+            return {"pgid": pgid, "state": state, "acting": acting}
+
+        cli.set_json("osd pool ls detail", [{"pool_id": 2, "pool_name": "vms"}])
+        stuck = [
+            pg("2.0", "undersized+degraded+peered", [1]),
+            pg("2.1", "active+undersized+degraded", [0, 1]),
+            pg("12.0", "undersized+degraded+peered", [1]),
+        ]
+        cli.set_json("pg dump_stuck undersized", {"stuck_pg_stats": stuck})
+        # Ceph gives the PGs that have any of the states.
+        some = [
+            pg("2.0", "active+clean", [0]),
+            pg("2.1", "active+recovery_wait+degraded", [0]),
+            pg("2.2", "active+recovering+degraded", [0]),
+        ]
+        cli.set_json("pg ls degraded recovering", {"pg_stats": some})
+
+        def ids(out: Any) -> list[str]:
+            return [r["pgid"] for r in rows(out)]
+
+        async with harness() as h:
+            everything = {"pool": "vms", "osd": 1, "states": ["peered"]}
+            assert ids(await h.call("pg_list", stuck="undersized", **everything)) == ["2.0"]
+            assert ids(await h.call("pg_list", states=["recovering", "degraded"])) == ["2.2"]
+            for other in ({"osd": 0}, {"stuck": "stale"}):
+                message = await h.error("pg_list", pool="nope", **other)
+                assert "no pool named 'nope'" in message
 
     @pytest.mark.parametrize(
         ("tool", "arguments"),
@@ -338,6 +410,15 @@ class TestDaemons:
         assert {"option": "daemonize", "value": "false", "source": "override"} in running
         assert "one daemon" in needs_daemon
 
+    async def test_one_option_a_daemon_runs_with(self, harness: Make, cli: FakeCli) -> None:
+        """What it runs with may not be what is stored for it."""
+        async with harness() as h:
+            other = await h.call("config_get", who="osd.0", option="daemonize", running=True)
+            default = await h.call("config_get", who="osd.0", option="osd_max_scrubs", running=True)
+        assert rows(other) == [{"option": "daemonize", "value": "false", "source": "override"}]
+        assert default["note"] == "runs with the default"
+        assert set(cli.calls) == {"config show osd.0"}
+
     async def test_daemon_perf_defaults_to_the_interesting_counters(self, harness: Make) -> None:
         async with harness() as h:
             out = await h.call("daemon_perf", daemon="osd.0")
@@ -359,11 +440,25 @@ class TestDaemons:
             out = await h.call(
                 "daemon_perf", daemon="osd.0", match=r"^osd\.op_w(_latency)?$", seconds=5
             )
-        assert rows(out["counters"])[0]["per_sec"] > 0
+        assert out["interval_s"] == 5
+        assert rows(out["counters"])[0]["per_sec"] == 100
         latency = rows(out["averages"])[0]
         assert latency["counter"] == "osd.op_w_latency"
         assert latency["interval_avg_ms"] == 4
         assert latency["avg_ms"] != 4  # the lifetime average is a different number
+
+    async def test_daemon_perf_asks_again_for_a_schema_it_did_not_get(
+        self, harness: Make, cli: FakeCli
+    ) -> None:
+        schema = "tell osd.0 perf schema"
+        cli.fail(schema, "Error ETIMEDOUT: timed out", 110)
+        async with harness() as h:
+            unknown = await h.call("daemon_perf", daemon="osd.0")
+            assert "counters" not in unknown
+            del cli.failures[schema]
+            for _ in range(2):
+                assert rows((await h.call("daemon_perf", daemon="osd.0"))["counters"])
+        assert cli.calls.count(schema) == 2
 
     async def test_daemon_perf_bad_pattern(self, harness: Make) -> None:
         async with harness() as h:
@@ -451,10 +546,33 @@ class TestCephCommand:
             out = await h.call("ceph_command", args=["osd", "dump"])
         assert len(out) < 2200 and "output truncated: 2000 of 50000" in out
 
-    @pytest.mark.parametrize("args", [[], ["ceph", "status"], ["osd", ""], ["a\nb"]])
-    async def test_malformed_arguments(self, harness: Make, args: list[str]) -> None:
+    @pytest.mark.parametrize(
+        "args",
+        [[], ["ceph", "status"], ["osd", ""], ["a\nb"], ["pg", "ls"] + ["x"] * raw.MOST_ARGS],
+    )
+    async def test_malformed_arguments(self, harness: Make, cli: FakeCli, args: list[str]) -> None:
         async with harness() as h:
             await h.error("ceph_command", args=args)
+        assert cli.calls == []
+
+    async def test_too_much_input(
+        self, harness: Make, cli: FakeCli, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(raw, "MOST_INPUT", 10)
+        args = ["nfs", "export", "apply", "mynfs"]
+        cli.responses["nfs export apply mynfs -i -"] = "ok"
+        async with harness(mode="admin") as h:
+            assert await h.call("ceph_command", args=args, input="x" * 10) == "ok"
+            message = await h.error("ceph_command", args=args, input="x" * 11)
+            assert "at most 10 characters" in message
+        assert len(cli.changes) == 1
+
+    async def test_help_is_text(self, harness: Make, cli: FakeCli) -> None:
+        """It is not data that would have to be read to find the secrets in it."""
+        cli.responses["config dump --help"] = "config dump  Show all configuration option(s)"
+        async with harness() as h:
+            out = await h.call("ceph_command", args=["config", "dump", "--help"])
+        assert out.startswith("config dump  Show")
 
     async def test_stdin_input_in_admin_mode(self, harness: Make, cli: FakeCli) -> None:
         # A JSON document must arrive as text; the SDK would decode it into a
@@ -491,6 +609,7 @@ class TestAdmin:
             await h.call("osd_set", osd=2, action="crush-reweight", value=1.5)
             await h.error("osd_set", osd=2, action="reweight")  # no value
             await h.error("osd_set", osd=2, action="primary-affinity", value=2)
+            await h.error("osd_set", osd=2, action="crush-reweight", value="inf")
         assert done["output"] == "marked out osd.2." and done["osd"]["id"] == 2
         assert cli.changes == ["osd out 2", "osd reweight 2 0.8", "osd crush reweight osd.2 1.5"]
 
@@ -531,6 +650,20 @@ class TestAdmin:
             "osd pool application enable cold rgw",
         ]
 
+    async def test_pool_create_that_ends_halfway(self, harness: Make, cli: FakeCli) -> None:
+        create = "osd pool create vms --pool_type=replicated"
+        cli.responses[create] = "pool 'vms' created"
+        cli.fail("osd pool application enable vms rbd", "Error EBUSY: try again", 16)
+        async with harness(mode="admin") as h:
+            message = await h.error("pool_create", name="vms", application="rbd")
+            (entry,) = rows(await h.call("change_log"))
+            cli.fail(create, "Error EPERM: no", 1)
+            nothing_done = await h.error("pool_create", name="vms", application="rbd")
+        assert "try again" in message
+        assert f"What came before it was done and stays: ceph {create}" in message
+        assert entry["outcome"].startswith("failed")
+        assert "stays" not in nothing_done
+
     async def test_pool_set(self, harness: Make, cli: FakeCli) -> None:
         cli.responses.update(
             {
@@ -554,22 +687,40 @@ class TestAdmin:
     async def test_config_set_reports_before_and_after(self, harness: Make, cli: FakeCli) -> None:
         values = iter(["0.0", "0.2", "0.2", "0.0"])
         cli.responses["config get osd osd_scrub_sleep"] = lambda: next(values)
-        cli.responses["config set osd/class:hdd osd_scrub_sleep --value=0.2"] = ""
-        cli.responses["config rm osd/class:hdd osd_scrub_sleep"] = ""
+        cli.responses["config set osd osd_scrub_sleep --value=0.2"] = ""
+        cli.responses["config rm osd osd_scrub_sleep"] = ""
         async with harness(mode="admin") as h:
-            done = await h.call(
-                "config_set", who="osd/class:hdd", option="osd_scrub_sleep", value="0.2"
-            )
-            undone = await h.call(
-                "config_set", who="osd/class:hdd", option="osd_scrub_sleep", remove=True
-            )
+            done = await h.call("config_set", who="osd", option="osd_scrub_sleep", value="0.2")
+            undone = await h.call("config_set", who="osd", option="osd_scrub_sleep", remove=True)
             await h.error("config_set", who="osd", option="osd_scrub_sleep")  # neither
             await h.error("config_set", who="osd", option="osd_scrub_sleep", value="1", remove=True)
         assert (done["previous"], done["now"]) == (0.0, 0.2)
         assert (undone["previous"], undone["now"]) == (0.2, 0.0)
         assert cli.changes == [
-            "config set osd/class:hdd osd_scrub_sleep --value=0.2",
-            "config rm osd/class:hdd osd_scrub_sleep",
+            "config set osd osd_scrub_sleep --value=0.2",
+            "config rm osd osd_scrub_sleep",
+        ]
+
+    async def test_config_set_for_a_part_of_the_osds(self, harness: Make, cli: FakeCli) -> None:
+        """`config get` knows no masks: what is set for one is read where it is stored."""
+
+        def stored(value: str) -> None:
+            entry = {"section": "osd", "mask": "class:hdd", "name": "osd_scrub_sleep"}
+            other = {"section": "osd", "mask": "", "name": "osd_scrub_sleep", "value": "0.7"}
+            cli.set_json("config dump", [other, {**entry, "value": value}])
+
+        stored("0.1")
+        cli.responses["config set osd/class:hdd osd_scrub_sleep --value=0.2"] = lambda: (
+            stored("0.2") or ""
+        )
+        async with harness(mode="admin") as h:
+            done = await h.call(
+                "config_set", who="osd/class:hdd", option="osd_scrub_sleep", value="0.2"
+            )
+            entry = await h.call("change_log", change_id=done["change"])
+        assert (done["previous"], done["now"]) == ("0.1", "0.2")
+        assert entry["undo_commands"] == [
+            "ceph config set osd/class:hdd osd_scrub_sleep --value=0.1"
         ]
 
     async def test_pool_delete(self, harness: Make, cli: FakeCli) -> None:
@@ -659,8 +810,8 @@ class TestMicroceph:
             "status": "ONLINE",
         }
         assert out["nodes"][1]["services"] == ["mon", "rgw"] and out["nodes"][1]["disks"] == 0
-        assert out["osd_disks"] == [{"osd": 1, "node": "node1", "path": "/dev/sdb"}]
-        assert out["available_disks"][0]["path"] == "/dev/sdc"
+        assert rows(out["osd_disks"]) == [{"osd": 1, "node": "node1", "path": "/dev/sdb"}]
+        assert rows(out["available_disks"])[0]["path"] == "/dev/sdc"
 
     async def test_status_survives_missing_json_support(self, harness: Make, cli: FakeCli) -> None:
         cli.microceph = {"status": STATUS}  # older MicroCeph: the JSON listings fail

@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import contextlib
 import ipaddress
+import math
 import re
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import anyio
@@ -22,8 +24,9 @@ from . import promtext
 from .ceph import CephClient, gather
 from .config import Settings
 from .http import Http, HttpError
-from .patterns import Pattern
+from .patterns import Budget, Pattern, PatternError
 from .promtext import Metric, Sample
+from .turns import Places
 
 MGR = "mgr-prometheus"
 EXPORTER = "ceph-exporter"
@@ -31,7 +34,12 @@ EXPORTER = "ceph-exporter"
 DISCOVERY_TTL = 300.0
 SCRAPE_TTL = 2.0
 PROBE_TIMEOUT = 2.0
+PROBE_BYTES = 64 << 10
 MAX_PROBE_HOSTS = 256
+MOST_QUERIES = 4
+"""Queries that Prometheus works on at once."""
+MOST_ANSWER = 32 << 20
+MOST_LABELS = 10
 
 
 @dataclass(frozen=True)
@@ -165,6 +173,7 @@ class MetricsHub:
         self._clock = clock
         self._discovery: Discovery | None = None
         self._scrapes: dict[str, Scrape] = {}
+        self._queries = Places(MOST_QUERIES)
 
     def now(self) -> float:
         return self._clock()
@@ -244,14 +253,13 @@ class MetricsHub:
         alive = await gather(*[lambda c=c: self._probe(c) for c in candidates])
         found.sources.extend(c for c, ok in zip(candidates, alive, strict=True) if ok)
 
-    async def cluster_hosts(self) -> dict[str, str]:
+    async def cluster_hosts(self, kinds: Sequence[str] = ("mon", "osd")) -> dict[str, str]:
         """IP -> hostname of every host running a mon or an OSD."""
-        osds, mons = await gather(
-            lambda: self._ceph.try_json(["osd", "metadata"], []),
-            lambda: self._ceph.try_json(["mon", "metadata"], []),
+        daemons = await gather(
+            *[lambda kind=kind: self._ceph.try_json([kind, "metadata"], []) for kind in kinds]
         )
         hosts: dict[str, str] = {}
-        for daemon in [*(mons or []), *(osds or [])]:
+        for daemon in [daemon for of_kind in daemons for daemon in of_kind or []]:
             name = daemon.get("hostname", "")
             for key in ("front_addr", "addrs"):
                 for addr in re.findall(r"v[12]:([^,\]\s]+(?:\][^,\s]*)?)", daemon.get(key, "")) or [
@@ -264,10 +272,10 @@ class MetricsHub:
 
     async def _probe(self, source: Source) -> bool:
         try:
-            text = await self._http.get_text(source.url, timeout=PROBE_TIMEOUT)
+            text = await self._http.get_text(source.url, timeout=PROBE_TIMEOUT, upto=PROBE_BYTES)
         except HttpError:
             return False
-        return "ceph_" in text[:65536]
+        return "ceph_" in text
 
     async def _find_prometheus(self, found: Discovery) -> None:
         s = self._settings
@@ -327,11 +335,12 @@ class MetricsHub:
         cached = self._scrapes.get(source.url)
         if cached and not fresh and not cached.error and self._clock() - cached.time < SCRAPE_TTL:
             return cached
-        now = self._clock()
         try:
             text = await self._http.get_text(source.url)
         except HttpError as exc:
-            return Scrape(source, now, error=str(exc))
+            return Scrape(source, self._clock(), error=str(exc))
+        # The figures are from when the answer came, not from when it was asked for.
+        now = self._clock()
         metrics = await anyio.to_thread.run_sync(promtext.parse, text)
         result = Scrape(source, now, metrics)
         self._scrapes[source.url] = result
@@ -349,6 +358,32 @@ class MetricsHub:
         )
         taken = [s.time for s in scrapes if not s.error]
         return Collection(max(taken) if taken else self._clock(), merge(scrapes), scrapes)
+
+    # ---------------------------------------------------------------- Prometheus
+
+    async def ask_prometheus(self, base: str, what: str, params: dict[str, Any]) -> dict[str, Any]:
+        """An answer of the Prometheus API: its `data`, `warnings` and `infos`."""
+        s = self._settings
+        user = s.prometheus_username
+        async with self._queries.one():
+            response = await self._http.request(
+                "POST",
+                f"{base}/api/v1/{what}",
+                data=params,
+                auth=(user, s.prometheus_password or "") if user else None,
+                most=MOST_ANSWER,
+            )
+        try:
+            body = await anyio.to_thread.run_sync(response.json)
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise HttpError(f"Prometheus at {base} returned HTTP {response.status_code}")
+        if body.get("status") != "success":
+            raise HttpError(
+                f"Prometheus rejected the query: {body.get('error', response.status_code)}"
+            )
+        return body
 
 
 def merge(scrapes: Iterable[Scrape]) -> dict[str, Metric]:
@@ -380,6 +415,15 @@ def merge(scrapes: Iterable[Scrape]) -> dict[str, Metric]:
 # ------------------------------------------------------------------ selection
 
 
+def label_patterns(labels: Mapping[str, str] | None) -> dict[str, Pattern]:
+    """The patterns of label filters. They have the time of one call together."""
+    labels = labels or {}
+    if len(labels) > MOST_LABELS:
+        raise PatternError(f"filters on more than {MOST_LABELS} labels are too many")
+    budget = Budget()
+    return {k: Pattern(v, f"label {k}", budget=budget) for k, v in labels.items()}
+
+
 def select(
     metrics: Mapping[str, Metric],
     name: str,
@@ -387,7 +431,7 @@ def select(
 ) -> list[tuple[str, Sample]]:
     """Samples whose metric name fully matches `name` (a regex) and whose
     labels fully match the given regexes. A missing label matches only ''."""
-    label_res = {k: Pattern(v, f"label {k}") for k, v in (labels or {}).items()}
+    label_res = label_patterns(labels)
     out: list[tuple[str, Sample]] = []
     exact = metrics.get(name)
     if exact is not None:
@@ -434,8 +478,8 @@ def rates(
 ) -> list[tuple[str, tuple[tuple[str, str], ...], float]]:
     """Per-second increase of matching counters between two collections.
 
-    Series that are missing from either side, or that went backwards (a daemon
-    restarted), are left out.
+    Series that are missing from either side, that went backwards (a daemon
+    restarted) or that have no number are left out.
     """
     elapsed = after.time - before.time
     if elapsed <= 0:
@@ -444,7 +488,7 @@ def rates(
     out = []
     for metric_name, sample in select(after.metrics, name, labels):
         prev = old.get((metric_name, sample.labels))
-        if prev is None or sample.value < prev:
+        if prev is None or not 0 <= sample.value - prev < math.inf:
             continue
         out.append((metric_name, sample.labels, (sample.value - prev) / elapsed))
     return out

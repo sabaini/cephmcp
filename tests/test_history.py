@@ -6,9 +6,11 @@ import json
 import math
 import random
 import stat
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 from conftest import FIXTURES, rows
 
@@ -48,7 +50,6 @@ class TestStore:
         assert got["osd/1/commit_ms"] == [(T0, 4.0, 4.0, 4.0), (T0 + 60, 6.0, 6.0, 6.0)]
         assert got["osd/2/commit_ms"] == [(T0 + 60, 1.0, 1.0, 1.0)]
         assert store.read("osd/*", T0 + 61, T0 + 120) == {}
-        assert store.latest("cluster/*") == {"cluster/used_bytes": (T0 + 60, 110.0)}
         cover = store.coverage()
         assert (cover.first, cover.last, cover.samples, cover.series) == (T0, T0 + 60, 2, 3)
 
@@ -64,11 +65,18 @@ class TestStore:
             store.write(start + 60 * minute, {"x": float(minute // 60), "y": float(minute)})
         now = start + RAW_KEEP + 2 * HOUR + 1  # the first two hours are older than two days
         store.compact(now, keep_days=90)
-        got = store.read("x", 0, now)["x"]
-        assert got[:2] == [(start + 1800, 0.0, 0.0, 0.0), (start + HOUR + 1800, 1.0, 1.0, 1.0)]
-        assert len(got) == 2 + 60 and got[2] == (start + 2 * HOUR, 2.0, 2.0, 2.0)
+        # Averages of an hour each, also of what is still there by the minute: an hour
+        # counts as much as any other, whatever is computed from them.
+        assert store.read("x", 0, now)["x"] == [
+            (start + 1800, 0.0, 0.0, 0.0),
+            (start + HOUR + 1800, 1.0, 1.0, 1.0),
+            (start + 2 * HOUR + 1770, 2.0, 2.0, 2.0),
+        ]
         first_hour = store.read("y", 0, now)["y"][0]
         assert first_hour == (start + 1800, 29.5, 0.0, 59.0)
+        # Of a period that has every sample, each is there.
+        fine = store.read("y", start + 2 * HOUR, now)["y"]
+        assert len(fine) == 60 and fine[0] == (start + 2 * HOUR, 120.0, 120.0, 120.0)
         assert store.coverage().first == start
         # Beyond the retention everything goes, series names included.
         store.compact(now + 100 * DAY, keep_days=90)
@@ -84,6 +92,39 @@ class TestStore:
         once = store.read("x", 0, now)
         store.compact(now + 30, 90)
         assert store.read("x", 0, now) == once
+
+    def test_two_servers_on_one_file(self, tmp_path: Path) -> None:
+        """One folds old samples and drops series while the other goes on writing: a
+        series may have another number afterwards."""
+        path = str(tmp_path / "x.db")
+        with closing(Store(path)) as one, closing(Store(path)) as two:
+            one.write(T0, {"old": 1.0, "x": 1.0})
+            two.write(T0 + 60, {"old": 1.0})
+            two.compact(T0 + 9 * DAY, keep_days=1)
+            assert two.names() == [] == one.names()
+            two.write(T0 + 9 * DAY, {"new": 5.0})
+            one.write(T0 + 9 * DAY, {"x": 7.0, "old": 8.0})
+            for store in (one, two):
+                got = store.read("*", 0, T0 + 9 * DAY)
+                assert {name: [p[1] for p in ps] for name, ps in got.items()} == {
+                    "new": [5.0], "old": [8.0], "x": [7.0],
+                }  # fmt: skip
+
+    def test_all_of_a_sample_or_nothing(self) -> None:
+        store = Store()
+        store.write(T0, {"x": 1.0}, [], {"seen": 1})
+        with pytest.raises(TypeError):
+            store.write(T0 + 60, {"x": 2.0}, [Event(T0, "a", "b", "c")], {"seen": object()})
+        assert store.read("*", 0, T0 + 60) == {"x": [(T0, 1.0, 1.0, 1.0)]}
+        assert store.events(0, T0 + 60) == [] and store.get_state("seen") == 1
+        store.write(T0 + 60, {"x": 2.0})
+        assert len(store.read("*", 0, T0 + 60)["x"]) == 2
+
+    def test_changes_since_goes_by_number(self) -> None:
+        store = Store()
+        for ts in (T0, T0 - 500, T0 + 5):  # the clock went back in between
+            store.log_change(ts, "t", "s", {}, [], [], "c", "done")
+        assert [c.id for c in store.changes_since(1)] == [3, 2]
 
     def test_only_one_recorder(self) -> None:
         store = Store()
@@ -103,8 +144,8 @@ class TestStore:
         assert [e.message for e in store.events(T0, T0 + 30)] == ["osd.3 went down"]
         assert len(store.events(0, T0 + 60)) == 2
         assert store.get_state("nothing") is None
-        store.set_state("k", {"a": [1, 2]})
-        store.set_state("k", {"a": [3]})
+        store.write(T0, {}, state={"k": {"a": [1, 2]}})
+        store.write(T0 + 60, {}, state={"k": {"a": [3]}})
         assert store.get_state("k") == {"a": [3]}
 
     def test_journal(self) -> None:
@@ -150,6 +191,7 @@ class TestStore:
         again = Store(path)
         assert again.read("a", 0, T0) == {"a": [(T0, 1.0, 1.0, 1.0)]}
         assert again.coverage().size_bytes
+        again.close()
 
 
 def series(values: list[float], step: float = 60.0) -> list[tuple[float, float]]:
@@ -291,6 +333,14 @@ class TestSampling:
         )
         assert not any(name.startswith(("osd/", "pool/")) for name in lean)
         assert "host/cephmcp-1/used_pct" in lean
+
+    def test_figures_that_are_null(self) -> None:
+        """As Ceph has them while a manager starts."""
+        status = load("microceph", "status")
+        status["pgmap"].update(degraded_ratio=None, misplaced_ratio=None, num_pgs=None)
+        status["pgmap"]["pgs_by_state"] = None
+        values = cluster_values(status, {"nodes": None}, {"osdstats": None}, {}, None)
+        assert values["cluster/degraded_pct"] == 0 == values["cluster/misplaced_pct"]
 
     @staticmethod
     def state(**changes: Any) -> dict[str, Any]:
@@ -487,6 +537,89 @@ class TestRecorder:
                 await recorder.run()
             assert recorder.samples == 1 and recorder.last_error == ""
 
+    async def test_a_surprise_does_not_stop_the_recorder(
+        self, harness: Any, cli: Any, clock: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An answer of a shape that nobody thought of, twice."""
+        cli.use("microceph")
+        good = cli.responses["status"]
+        cli.set_json("status", {"pgmap": 5})
+        naps = 0
+
+        async def nap(seconds: float) -> None:
+            nonlocal naps
+            naps += 1
+            assert (recorder.samples, bool(recorder.last_error)) == (
+                (0, True),
+                (0, True),
+                (1, False),
+            )[naps - 1]
+            if naps == 2:
+                cli.responses["status"] = good
+            if naps == 3:
+                tg.cancel_scope.cancel()
+                await anyio.sleep(1)
+
+        async with harness() as h, anyio.create_task_group() as tg:
+            app = h.app
+            recorder = Recorder(app.settings, app.ceph, app.metrics, app.history, clock, nap)
+            tg.start_soon(recorder.run)
+        assert naps == 3 and not recorder.running
+        (record,) = [r for r in caplog.records if r.name == "cephmcp.recorder"]
+        assert record.exc_info and "history sample failed" in record.message
+
+    async def test_ending_gives_the_lease_back(self, harness: Any, cli: Any, clock: Any) -> None:
+        cli.use("microceph")
+        async with harness() as h:
+            app, sleeping = h.app, anyio.Event()
+
+            async def nap(seconds: float) -> None:
+                sleeping.set()
+                await anyio.sleep_forever()
+
+            recorder = Recorder(app.settings, app.ceph, app.metrics, app.history, clock, nap)
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(recorder.run)
+                await sleeping.wait()
+                store = await app.history.store()
+                assert store.recorder(clock.now) == recorder.owner
+                tg.cancel_scope.cancel()
+            assert store.recorder(clock.now) is None
+
+    async def test_nothing_is_opened_only_to_give_the_lease_back(
+        self, harness: Any, cli: Any, clock: Any, tmp_path: Path
+    ) -> None:
+        cli.fail("fsid", "Error ETIMEDOUT: cluster unreachable", 110)
+        async with harness(state_dir=str(tmp_path / "state")) as h, anyio.create_task_group() as tg:
+            app = h.app
+
+            async def nap(seconds: float) -> None:
+                tg.cancel_scope.cancel()
+                cli.failures.pop("fsid")
+                cli.calls.clear()
+                await anyio.sleep(1)
+
+            recorder = Recorder(app.settings, app.ceph, app.metrics, app.history, clock, nap)
+            tg.start_soon(recorder.run)
+        assert "cluster unreachable" in recorder.last_error
+        assert cli.calls == [] and not (tmp_path / "state").exists()
+
+    async def test_the_history_file(self, harness: Any, cli: Any, tmp_path: Path) -> None:
+        cli.use("microceph")
+        cli.responses["fsid"] = "abc-1"
+        async with harness(state_dir=str(tmp_path)) as h:
+            await h.app.recorder.sample()
+            out = await h.call("history_query")
+            assert out["history"]["file"] == str(tmp_path / "abc-1.db")
+            assert (tmp_path / "abc-1.db-wal").exists()
+            # Whatever goes wrong with it is told, and breaks nothing else.
+            (await h.app.history.store())._db.execute("DROP TABLE points")
+            assert "cannot use the history: no such table" in await h.error(
+                "history_query", series="cluster/*"
+            )
+            assert "HEALTH" in json.dumps(await h.call("cluster_status"))
+        assert not (tmp_path / "abc-1.db-wal").exists(), "closed with the server"
+
 
 class TestTimeline:
     def test_stamps(self) -> None:
@@ -494,10 +627,15 @@ class TestTimeline:
         assert timeline.parse_stamp("2026-11-11T14:16:35.464323+0000") == pytest.approx(expected)
         assert timeline.parse_stamp("2026-11-11T14:16:35.464323Z") == pytest.approx(expected)
         assert timeline.parse_stamp("2026-11-11T14:16:35Z") == int(expected)
-        assert timeline.parse_stamp("2026-11-11 14:16:35.464323") == int(expected)
+        assert timeline.parse_stamp("2026-11-11 14:16:35.464323") == pytest.approx(expected)
+        assert timeline.parse_stamp("2026-11-11T14:16:35.464323123Z") == pytest.approx(expected)
+        assert timeline.parse_stamp("2026-11-11 16:16:35+02:00") == int(expected)
+        assert timeline.parse_stamp("2026-11-11 09:16:35-0500") == int(expected)
         assert timeline.parse_stamp(12.5) == 12.5
-        assert timeline.parse_stamp("yesterday") is None and timeline.parse_stamp(None) is None
+        for nonsense in ("yesterday", "2026-11-11T14:16:35 CET", None, True, math.nan, math.inf):
+            assert timeline.parse_stamp(nonsense) is None, nonsense
         assert timeline.fmt_time(expected) == "2026-11-11 14:16:35"
+        assert timeline.fmt_time(math.inf) is None and timeline.fmt_time(1e12) is None
 
     def test_cluster_log_without_the_chatter(self) -> None:
         entries = timeline.cluster_entries(load("microceph", "log_cluster"))
@@ -663,7 +801,7 @@ class TestWhatChanged:
             quiet = await h.call("what_changed", since="-10m")
             assert quiet["events"] == "nothing on record in this period"
             assert "before the end" in await h.error("what_changed", since="-1h", until="-2h")
-            assert "times must be" in await h.error("what_changed", since="last week")
+            assert "'last week' is no time" in await h.error("what_changed", since="last week")
 
     async def test_recorder_fills_in_where_the_logs_end(
         self, harness: Any, cli: Any, clock: Any
@@ -871,6 +1009,23 @@ class TestCapacityForecast:
         assert out["forecast"] == "raw usage is not growing; no limit is being approached"
         assert "limits_reached" not in out
 
+    async def test_a_limit_that_is_far_off(self, harness: Any, cli: Any, clock: Any) -> None:
+        """A few bytes a day: a date in the year 9000000 cannot even be written."""
+        cli.use("microceph")
+        async with harness() as h:
+            store = await h.app.history.store()
+            used = cli.load("df detail")["stats"]["total_used_raw_bytes"]
+            for hour in range(48):
+                values = {"cluster/used_bytes": used + hour, "pool/testpool/stored_bytes": hour}
+                store.write(clock.now - (48 - hour) * HOUR, values)
+            out = await h.call("capacity_forecast")
+            assert set(out["limits_reached"].values()) == {"not within ten years at this rate"}
+            pool = next(p for p in rows(out["pools"]) if p["pool"] == "testpool")
+            assert pool["full_in_days"] == "over 3650"
+            if "chart" in await h.tools():
+                _, text = await h.content("chart", kind="capacity")
+                assert "limits_reached" not in text.text and "24 B" in text.text
+
     async def test_prometheus_is_used_when_it_knows_more(
         self, harness: Any, cli: Any, net: Any, clock: Any
     ) -> None:
@@ -952,6 +1107,87 @@ class TestOsdOutliers:
         async with harness() as h:
             out = await h.call("osd_outliers")
         assert out["result"] == "fewer than 3 OSDs per device class: nothing to compare with"
+
+
+@pytest.mark.anyio
+class TestCompactedHistory:
+    """Four days at a sample every ten minutes, of which the first two are left as
+    hourly averages: each day has to count as much as any other."""
+
+    async def fill(self, h: Any, cli: Any) -> Store:
+        cli.use("microceph")
+        store = await h.app.history.store()
+        used = cli.load("df detail")["stats"]["total_used_raw_bytes"]
+        now = h.clock.now
+        for n in range(4 * 144 + 1):
+            when = now - 4 * DAY + n * 600
+            late = when >= now - 2 * DAY
+            store.write(
+                when,
+                {
+                    "cluster/op_w_latency_ms": 20.0 if late else 10.0,
+                    "cluster/used_bytes": used - (now - when) / DAY * 2**30,
+                    "pool/testpool/stored_bytes": 2**30 + (when - now) / DAY * 2**28,
+                    **{f"osd/{i}/commit_ms": 40.0 if i == 4 and late else 8.0 for i in range(1, 7)},
+                },
+            )
+        store.compact(now, keep_days=90)
+        assert 45 <= store._db.execute("SELECT count(DISTINCT ts) FROM rollup").fetchone()[0] <= 49
+        return store
+
+    async def test_query(self, harness: Any, cli: Any) -> None:
+        async with harness() as h:
+            await self.fill(h, cli)
+            out = await h.call(
+                "history_query", series="cluster/op_w_latency_ms", since="-4d", points=4
+            )
+            recent = await h.call(
+                "history_query", series="cluster/op_w_latency_ms", since="-3h", points=6
+            )
+        (row,) = rows(out)
+        assert row["values"] == [10, 10, 20, 20] and row["avg"] == pytest.approx(15, abs=0.3)
+        assert (row["min"], row["max"], row["last"]) == (10, 20, 20)
+        shift = timeline.parse_stamp(row["shift"].partition(" at ")[2][:19].replace(" ", "T") + "Z")
+        assert row["shift"].startswith("rose from 10 ms to 20 ms at ")
+        assert shift == pytest.approx(h.clock.now - 2 * DAY, abs=HOUR)
+        assert rows(recent)[0]["values"] == [20] * 6
+
+    async def test_what_changed(self, harness: Any, cli: Any) -> None:
+        async with harness() as h:
+            await self.fill(h, cli)
+            out = await h.call("what_changed", since="-60h")
+        shifts = {s["series"]: s for s in rows(out["metric_shifts"])}
+        assert list(shifts) == ["osd/4/commit_ms", "cluster/op_w_latency_ms"]
+        assert (shifts["osd/4/commit_ms"]["before"], shifts["osd/4/commit_ms"]["after"]) == (
+            "8 ms", "40 ms",
+        )  # fmt: skip
+
+    async def test_forecast(self, harness: Any, cli: Any) -> None:
+        async with harness() as h:
+            await self.fill(h, cli)
+            out = await h.call("capacity_forecast", days=30)
+        assert out["growth_per_day"] == "1 GiB" and out["basis"]["history"] == "3.98d"
+        assert 95 <= out["basis"]["samples"] <= 98
+        pool = next(p for p in rows(out["pools"]) if p["pool"] == "testpool")
+        assert pool["growth_per_day"] == "256 MiB"
+
+    async def test_outliers(self, harness: Any, cli: Any) -> None:
+        async with harness() as h:
+            await self.fill(h, cli)
+            (found,) = rows((await h.call("osd_outliers", since="-4d"))["outliers"])
+        assert (found["osd"], found["commit_ms"], found["times_peers"]) == ("osd.4", 40, 5)
+        assert found["earlier"] == 1
+
+    async def test_charts(self, harness: Any, cli: Any) -> None:
+        pytest.importorskip("PIL")
+        async with harness() as h:
+            await self.fill(h, cli)
+            image, text = await h.content("chart", series="cluster/op_w_latency_ms", since="-4d")
+            (row,) = rows(json.loads(text.text)["series"])
+            assert image.mime_type == "image/png"
+            assert (row["min"], row["avg"], row["max"]) == ("10 ms", "15.1 ms", "20 ms")
+            _, text = await h.content("chart", kind="capacity")
+            assert json.loads(text.text)["growth_per_day"] == "1 GiB"
 
 
 class TestSettings:

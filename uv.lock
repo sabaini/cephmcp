@@ -50,6 +50,9 @@ dependencies = [
     { name = "httpx2", version = "2.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "httpx2", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "mcp" },
+    { name = "mcp-types" },
+    { name = "pydantic" },
+    { name = "uvicorn" },
 ]
 
 [package.optional-dependencies]
@@ -71,7 +74,10 @@ requires-dist = [
     { name = "anyio", specifier = ">=4.9" },
     { name = "httpx2", specifier = ">=2.10" },
     { name = "mcp", specifier = ">=2.3,<3" },
+    { name = "mcp-types", specifier = ">=2.3,<3" },
     { name = "pillow", marker = "extra == 'charts'", specifier = ">=10.1" },
+    { name = "pydantic", specifier = ">=2.12" },
+    { name = "uvicorn", specifier = ">=0.31" },
 ]
 provides-extras = ["charts"]
 

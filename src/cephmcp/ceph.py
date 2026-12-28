@@ -16,11 +16,12 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, TypeVar
 
 import anyio
+import anyio.to_thread
 
 from . import transport
 from .config import Settings
 from .redact import redact_words
-from .runner import CommandError, CommandResult, Runner, run_command
+from .runner import LARGE, CommandError, CommandResult, Runner, run_command
 from .turns import LongCalls, Places
 
 if sys.version_info < (3, 11):  # pragma: no cover
@@ -52,7 +53,8 @@ async def gather(*calls: Callable[[], Awaitable[Any]]) -> list[Any]:
 
     If any of them fails, the others are cancelled and the first failure is
     raised as itself, not wrapped in the task group's exception group, so
-    callers can catch CephError as usual.
+    callers can catch CephError as usual. An order to stop comes before any
+    failure, for nobody to catch it by mistake.
     """
     results: list[Any] = [None] * len(calls)
 
@@ -64,11 +66,22 @@ async def gather(*calls: Callable[[], Awaitable[Any]]) -> list[Any]:
             for i, call in enumerate(calls):
                 tg.start_soon(one, i, call)
     except BaseExceptionGroup as group:
-        failure: BaseException = group
-        while isinstance(failure, BaseExceptionGroup):
-            failure = failure.exceptions[0]
-        raise failure from None
+        failures = _single(group)
+        raise next((f for f in failures if not isinstance(f, Exception)), failures[0]) from None
     return results
+
+
+def _single(failure: BaseException) -> list[BaseException]:
+    if not isinstance(failure, BaseExceptionGroup):
+        return [failure]
+    return [single for each in failure.exceptions for single in _single(each)]
+
+
+async def decoded(text: str) -> Any:
+    """What is said in JSON. Much of it takes a while: others have their turn meanwhile."""
+    if len(text) < LARGE:
+        return json.loads(text)
+    return await anyio.to_thread.run_sync(json.loads, text)
 
 
 class _Cli:
@@ -79,12 +92,19 @@ class _Cli:
     fallbacks: tuple[str, ...] = ()
     hint = ""
 
-    def __init__(self, prefix: Sequence[str], settings: Settings, runner: Runner):
+    def __init__(
+        self,
+        prefix: Sequence[str],
+        settings: Settings,
+        runner: Runner,
+        beside: _Cli | None = None,
+    ):
+        """`beside`: another CLI that the limits on what runs at once hold for as well."""
         self.settings = settings
         self._runner = runner
         self._prefix: list[str] | None = list(prefix) or None
-        self._places = Places(MAX_CONCURRENT_COMMANDS)
-        self._long = LongCalls(MAX_LONG_CALLS, MAX_LONG_CALLS_IN_ALL)
+        self._places = beside._places if beside else Places(MAX_CONCURRENT_COMMANDS)
+        self._long = beside._long if beside else LongCalls(MAX_LONG_CALLS, MAX_LONG_CALLS_IN_ALL)
 
     def locate(self) -> list[str] | None:
         """The argv prefix, autodetected if it was not configured. None if absent."""
@@ -214,11 +234,11 @@ class CephClient(_Cli):
         if not text:
             return None
         if result.truncated:
-            raise CephError(f"`ceph {' '.join(args)}` produced too much output to process")
+            raise CephError(f"`{self._named(args)}` produced too much output to process")
         try:
-            return json.loads(text)
+            return await decoded(text)
         except ValueError:
-            raise CephError(f"`ceph {' '.join(args)}` did not return JSON: {text[:300]}") from None
+            raise CephError(f"`{self._named(args)}` did not return JSON: {text[:300]}") from None
 
     async def try_json(
         self, args: Sequence[str], default: T | None = None, *, timeout: float | None = None
@@ -236,8 +256,10 @@ class MicroCephClient(_Cli):
     fallbacks = ("/snap/bin/microceph",)
     hint = "This host does not run MicroCeph, or --microceph-cmd needs to be set."
 
-    def __init__(self, settings: Settings, runner: Runner = run_command):
-        super().__init__(settings.microceph_cmd, settings, runner)
+    def __init__(
+        self, settings: Settings, runner: Runner = run_command, beside: CephClient | None = None
+    ):
+        super().__init__(settings.microceph_cmd, settings, runner, beside)
 
     @property
     def available(self) -> bool:

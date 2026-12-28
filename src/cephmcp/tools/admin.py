@@ -7,10 +7,12 @@ change_undo).
 
 from __future__ import annotations
 
+import math
 from typing import Annotated, Any, Literal
 
 from mcp.server.elicitation import ElicitationResult
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.resolve import Elicit, Resolve
 from pydantic import Field
 
@@ -18,10 +20,18 @@ from .. import guard
 from ..app import App, UsageError
 from ..ceph import CephError, gather
 from ..guard import Approval
-from ..redact import REDACTED, is_sensitive_name
+from ..redact import REDACTED, command_line, is_sensitive_name
 from ..render import compact
 from ..topology import build
-from .common import config_option, config_value, config_who, osd_id, pool_name, word
+from .common import (
+    config_option,
+    config_value,
+    config_who,
+    osd_id,
+    pool_name,
+    single_line,
+    word,
+)
 from .storage import osd_rows, pool_rows
 
 ClusterFlag = Literal[
@@ -51,17 +61,16 @@ async def apply(
     undo: list[Step] | None = None,
     *,
     timeout: float | None = None,
-    undoes: int | None = None,
     note: str = "",
 ) -> dict[str, Any]:
-    """Run ceph commands as one journaled change. The journal keeps the
-    commands as they were run; what is returned to the model is masked."""
-    ran: list[str] = []
+    """Run ceph commands as one journaled change. Secrets are masked in the
+    commands that are put on record and returned; the undo keeps them."""
+    ran: list[Step] = []
     outputs: list[str] = []
     client = guard.client_name(ctx)
     try:
         for args in commands:
-            ran.append("ceph " + " ".join(args))
+            ran.append(["ceph", *args])
             result = await app.ceph.run(args, timeout=timeout)
             output = (result.stdout.strip() + "\n" + result.stderr.strip()).strip()
             if output:
@@ -71,22 +80,26 @@ async def apply(
             tool,
             summary,
             arguments=arguments,
-            commands=ran,
-            outcome=f"failed: {str(exc)[:300]}",
+            commands=[command_line(step) for step in ran],
+            outcome=f"failed: {exc}",
             client=client,
-            undoes=None,
         )
+        if len(ran) > 1:
+            before = "; ".join(command_line(step) for step in ran[:-1])
+            raise CephError(
+                f"{exc}\nWhat came before it was done and stays: {before}",
+                returncode=exc.returncode,
+            ) from None
         raise
     change = await app.journal(
         tool,
         summary,
         arguments=arguments,
-        commands=ran,
+        commands=[command_line(step) for step in ran],
         undo=undo or [],
         client=client,
-        undoes=undoes,
     )
-    shown = [app.scrub(command) for command in ran]
+    shown = [command_line(step, secrets=app.settings.allow_secrets) for step in ran]
     result = {
         "ran": shown[0] if len(shown) == 1 else shown,
         "output": app.scrub("\n".join(outputs)) or None,
@@ -100,6 +113,21 @@ async def apply(
 UNKNOWN_BEFORE = "The state before this change could not be read, so it has no automatic undo."
 
 
+def stored_value(dump: Any, who: str, option: str) -> Any:
+    """What the configuration database (`ceph config dump`) has for exactly this
+    scope and mask; None without an entry."""
+    scope, *masks = who.split("/")
+    for entry in dump or []:
+        mask = entry.get("mask") or ""
+        if (
+            entry.get("section") == scope
+            and entry.get("name") == option
+            and sorted(mask.split("/") if mask else []) == sorted(masks)
+        ):
+            return entry.get("value")
+    return None
+
+
 def group_flags(df_tree: Any, osd_dump: Any) -> dict[str, list[str]] | None:
     """Flags set on single OSDs, CRUSH buckets and device classes, by name;
     None if the cluster did not say."""
@@ -108,8 +136,18 @@ def group_flags(df_tree: Any, osd_dump: Any) -> dict[str, list[str]] | None:
     return build(df_tree, osd_dump, [], None).scoped_flags
 
 
-async def approve_pool_delete(ctx: Context, pool: str) -> Elicit[Approval] | str:
-    """Ask the operator before a pool goes."""
+def check_named_twice(pool: str, confirm: str) -> None:
+    pool_name(pool)
+    if confirm != pool:
+        raise UsageError("confirm must repeat the pool name exactly")
+
+
+async def approve_pool_delete(ctx: Context, pool: str, confirm: str) -> Elicit[Approval] | str:
+    """Ask the operator before a pool goes, once it is clear which."""
+    try:
+        check_named_twice(pool, confirm)
+    except UsageError as exc:
+        raise ToolError(str(exc)) from None
     return guard.request(ctx, f"Delete pool '{pool}' and all data in it? This cannot be undone.")
 
 
@@ -160,7 +198,7 @@ def register(server: MCPServer, app: App) -> None:
                 # Undo must leave alone what was already as asked: a flag that
                 # somebody else set stays theirs to clear.
                 def has(target: str) -> bool:
-                    key = f"osd.{target}" if target.isdigit() else target
+                    key = f"osd.{target}" if target.isdecimal() else target
                     return flag in state.get(key, [])
 
                 changed = [t for t in names if has(t) != (action == "set")]
@@ -228,7 +266,7 @@ def register(server: MCPServer, app: App) -> None:
         policy.require("write", "changing an OSD")
         n = osd_id(osd)
         if action not in ("in", "out"):
-            if value is None:
+            if value is None or not math.isfinite(value):
                 raise UsageError(f"{action} needs a value")
             if action != "crush-reweight" and value > 1:
                 raise UsageError(f"{action} takes a value between 0 and 1")
@@ -242,11 +280,12 @@ def register(server: MCPServer, app: App) -> None:
         )
         state = next((o for o in (dump or {}).get("osds") or [] if o.get("osd") == n), None)
         undo: list[Step] = []
+        previous: Any
         if action in ("in", "out"):
             commands = [["osd", action, str(n)]]
-            was_in = bool(state.get("in")) if state else None
-            if was_in is not None and was_in != (action == "in"):
-                undo = [["ceph", "osd", "in" if was_in else "out", str(n)]]
+            previous = bool(state.get("in")) if state else None
+            if previous is not None and previous != (action == "in"):
+                undo = [["ceph", "osd", "in" if previous else "out", str(n)]]
             summary = f"mark osd.{n} {action}"
         else:
             assert value is not None
@@ -271,7 +310,7 @@ def register(server: MCPServer, app: App) -> None:
             {"osd": n, "action": action, "value": value},
             commands,
             undo,
-            note="" if state is not None and node is not None else UNKNOWN_BEFORE,
+            note="" if previous is not None else UNKNOWN_BEFORE,
         )
         after = await ceph.try_json(["osd", "df", "tree"], {})
         done["osd"] = next((r for r in osd_rows(after or {}, None) if r["id"] == n), None)
@@ -371,7 +410,8 @@ def register(server: MCPServer, app: App) -> None:
         policy.require("write", "changing a pool")
         pool_name(pool)
         word(option, "pool option")
-        if not value or "\n" in value or (value.startswith("-") and not value[1:].isdigit()):
+        single_line(value)
+        if not value or (value.startswith("-") and not value[1:].isdecimal()):
             raise UsageError("value must be a single plain value")
         arguments = {"pool": pool, "option": option, "value": value}
         if option == "application":
@@ -442,26 +482,18 @@ def register(server: MCPServer, app: App) -> None:
         config_option(option)
         if remove == bool(value):
             raise UsageError("give either a value to set, or remove=true")
-        if "\n" in value:
-            raise UsageError("value must be a single line")
-        scope, _, mask = who.partition("/")
-        before, dump = await gather(
-            lambda: config_value(ceph, scope, option, check=False),
-            lambda: ceph.try_json(["config", "dump"]),
-        )
+        single_line(value)
+
+        async def in_effect() -> Any:
+            if "/" in who:
+                # `config get` knows no masks: only the database tells what one sets.
+                return stored_value(await ceph.try_json(["config", "dump"]), who, option)
+            return await config_value(ceph, who, option, check=False)
+
+        before, dump = await gather(in_effect, lambda: ceph.try_json(["config", "dump"]))
         known = isinstance(dump, list)
-        # What undo restores is the entry in the database for exactly this
-        # scope, which is not the same as the value in effect.
-        stored = next(
-            (
-                e.get("value")
-                for e in dump or []
-                if e.get("section") == scope
-                and (e.get("mask") or "") == mask
-                and e.get("name") == option
-            ),
-            None,
-        )
+        # What undo restores is the entry in the database, not the value in effect.
+        stored = stored_value(dump, who, option)
         if not known:
             # Whether an entry existed is unknown: removing it on undo could
             # uncover a different value than the one that was in force.
@@ -486,7 +518,7 @@ def register(server: MCPServer, app: App) -> None:
             undo,
             note="" if known else UNKNOWN_BEFORE,
         )
-        now = await config_value(ceph, scope, option, check=False)
+        now = await in_effect()
         if is_sensitive_name(option) and not app.settings.allow_secrets:
             # The option holds a secret: neither the old nor the new value is shown.
             before = REDACTED if before is not None else None
@@ -510,11 +542,9 @@ def register(server: MCPServer, app: App) -> None:
         """Delete a pool and all data in it. This cannot be undone. Where the
         client can ask its user, the server asks for approval first."""
         policy.require("destructive", "deleting a pool")
-        pool_name(pool)
-        if confirm != pool:
-            raise UsageError("confirm must repeat the pool name exactly")
+        check_named_twice(pool, confirm)
         # Without a person to ask, the repeated pool name is the confirmation.
-        guard.granted(approval, confirm, pool)
+        guard.granted(ctx, approval, confirm, pool)
         try:
             return compact(
                 await apply(

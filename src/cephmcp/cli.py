@@ -16,19 +16,24 @@ from typing import Any
 
 import anyio
 from anyio.abc import TaskStatus
+from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 
 from . import __version__
+from .app import App
 from .ceph import CephError
-from .config import ENV_PREFIX, Settings, default_state_dir, env_values, validate
-from .server import build_server, charts_available
+from .config import ENV_PREFIX, Settings, default_state_dir, env_values, unknown_env, validate
+from .server import LogLevel, build_server, charts_available
+
+log = logging.getLogger("cephmcp")
 
 DESCRIPTION = """\
 MCP server for Ceph and MicroCeph: lets AI agents inspect, measure and
 administer a cluster.
 
 By default it serves MCP on stdin/stdout and is read-only. The permission,
-cluster access and metrics options can also be set through the environment:
---ceph-cmd is CEPHMCP_CEPH_CMD.
+cluster access, metrics, history and output options can also be set through the
+environment: --ceph-cmd is CEPHMCP_CEPH_CMD.
 """
 
 EPILOG = """\
@@ -38,6 +43,21 @@ examples:
   cephmcp --ceph-cmd 'ssh node1 sudo ceph' reach a cluster over ssh
   cephmcp --transport http --port 8000     serve streamable HTTP on localhost
   cephmcp --check                          test the setup and exit
+
+environment variables that are named otherwise than their option:
+  CEPHMCP_DISCOVER_EXPORTERS=no            --no-discover
+  CEPHMCP_TLS_VERIFY=no                    --insecure-tls
+  CEPHMCP_RECORD=no                        --no-record
+  CEPHMCP_CEPH_EXPORTER_URLS               --ceph-exporter-url, several with commas
+  CEPHMCP_OSD_HELPER_URLS                  --osd-helper-url, several with commas
+
+and those that have none:
+  CEPHMCP_CONNECT_TIMEOUT                  seconds ceph may take to connect (10)
+  CEPHMCP_HTTP_TIMEOUT                     seconds a metric endpoint may take (10)
+  CEPHMCP_PROMETHEUS_USERNAME, CEPHMCP_PROMETHEUS_PASSWORD
+                                           login at the Prometheus server
+  CEPHMCP_HISTORY_MAX_OSDS                 beyond this many OSDs history has no
+                                           series for each of them (500)
 """
 
 
@@ -238,6 +258,10 @@ _ARG_FIELDS = (
 def settings_from(args: argparse.Namespace, environ: dict[str, str] | None = None) -> Settings:
     """Environment first, command-line flags on top."""
     values: dict[str, Any] = env_values(environ)
+    for name in unknown_env(environ):
+        log.warning("%s is not a setting and has no effect; see cephmcp --help", name)
+    if args.record_only and (args.no_state or args.record is False):
+        raise ValueError("record-only records to disk: it goes with neither no-state nor no-record")
     for field in _ARG_FIELDS:
         value = getattr(args, field)
         if value is not None:
@@ -268,19 +292,36 @@ def is_loopback(host: str) -> bool:
         return False
 
 
+def transport_security(host: str) -> TransportSecuritySettings | None:
+    """On a loopback address requests count as the user's own. So that no web page
+    sends any, by a name of its own that leads there, only the names of this
+    address are answered. (The SDK does this for the usual ones by itself.)"""
+    if not is_loopback(host):
+        return None
+    names = {"localhost", "127.0.0.1", "[::1]", f"[{host}]" if ":" in host else host}
+    hosts = [name + port for name in sorted(names) for port in ("", ":*")]
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=[f"{scheme}://{h}" for scheme in ("http", "https") for h in hosts],
+    )
+
+
 class BearerAuth:
     """ASGI middleware: require `Authorization: Bearer <token>` on every request."""
 
     def __init__(self, app: Any, token: str):
         self.app = app
-        self.expected = f"Bearer {token}".encode()
+        self.expected = token.encode()
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        given = dict(scope.get("headers") or []).get(b"authorization", b"")
-        if hmac.compare_digest(given, self.expected):
+        given = [value for name, value in scope.get("headers") or [] if name == b"authorization"]
+        # With several it would be a matter of taste which one counts.
+        scheme, _, token = (given[0] if len(given) == 1 else b"").partition(b" ")
+        if scheme.lower() == b"bearer" and hmac.compare_digest(token.strip(), self.expected):
             await self.app(scope, receive, send)
             return
         await send(
@@ -293,9 +334,17 @@ class BearerAuth:
         await send({"type": "http.response.body", "body": b"unauthorized\n"})
 
 
-async def check(settings: Settings) -> int:
+async def check(settings: Settings, log_level: LogLevel = "WARNING") -> int:
     """Print what the server can reach. Returns a process exit status."""
-    server, app = build_server(settings)
+    server, app = build_server(settings, log_level=log_level)
+    try:
+        return await _check(server, app)
+    finally:
+        await app.aclose()
+
+
+async def _check(server: MCPServer, app: App) -> int:
+    settings = app.settings
     ok = True
     print(
         f"cephmcp {__version__}, mode {settings.mode}"
@@ -332,7 +381,6 @@ async def check(settings: Settings) -> int:
     )
     tools = await server.list_tools()
     print(f"tools ({len(tools)}):        {', '.join(t.name for t in tools)}")
-    await app.http.aclose()
     return 0 if ok else 1
 
 
@@ -345,7 +393,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(str(exc))
 
     if args.check:
-        return anyio.run(check, settings)
+        return anyio.run(check, settings, args.log_level)
 
     # Building the server also sets up logging, on stderr.
     server, app = build_server(settings, log_level=args.log_level)
@@ -389,7 +437,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     await serve()
                 tasks.cancel_scope.cancel()
         finally:
-            app.history.close()
+            with anyio.CancelScope(shield=True):
+                await app.aclose()
 
     if args.record_only:
         print(
@@ -413,10 +462,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if bool(args.tls_cert) != bool(args.tls_key):
         parser.error("--tls-cert and --tls-key must be given together")
+    if not 1 <= args.port <= 65535:
+        parser.error(f"--port {args.port} is not a port: they go from 1 to 65535")
 
     import uvicorn
 
-    asgi: Any = server.streamable_http_app(host=args.host)
+    asgi: Any = server.streamable_http_app(
+        host=args.host, transport_security=transport_security(args.host)
+    )
     if token:
         asgi = BearerAuth(asgi, token)
     config = uvicorn.Config(

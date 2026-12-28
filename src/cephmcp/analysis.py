@@ -80,6 +80,7 @@ def find_shift(
     stands out from the noise (`min_score`), amounts to at least
     `min_relative` of the larger level, and exceeds `min_absolute`.
     """
+    points = [(t, v) for t, v in points if math.isfinite(v)]
     n = len(points)
     if n < 8:
         return None
@@ -208,8 +209,9 @@ def outliers(
     A member is reported when its typical value (see `typical`) is at least
     `min_ratio` times the median of the group and at least `min_excess` above it, or when it has
     drifted: its ratio to the group grew by half between the first and the
-    second half of the window. `floor` is the smallest median to divide by, so
-    that a group idling near zero does not make everyone an outlier.
+    second half of the window, each compared with what the group was like in
+    that half. `floor` is the smallest median to divide by, so that a group
+    idling near zero does not make everyone an outlier.
     """
     levels = {name: m for name, pts in series.items() if (m := typical(pts)) is not None}
     if len(levels) < 3:
@@ -217,29 +219,35 @@ def outliers(
     middle = statistics.median(levels.values())
     base = max(middle, floor)
 
-    def halves(name: str) -> tuple[float | None, float | None]:
-        pts = series[name]
-        if len(pts) < 8:
-            return None, None
-        half = len(pts) // 2
-        return typical(pts[:half]), typical(pts[half:])
+    times = [point[0] for points in series.values() for point in points]
+    # The same moment for all, however many samples each has.
+    middle_time = (min(times) + max(times)) / 2
 
-    first_halves = {n: halves(n)[0] for n in levels}
-    early = [v for v in first_halves.values() if v is not None]
-    early_base = max(statistics.median(early), floor) if len(early) >= 3 else None
+    def half(late: bool) -> tuple[dict[str, float], float | None]:
+        """What each member was like in one half of the window, and the group."""
+        parts = {
+            name: [p for p in series[name] if (p[0] >= middle_time) == late]
+            for name in levels
+            if len(series[name]) >= 8
+        }
+        values = {n: m for n, pts in parts.items() if (m := typical(pts)) is not None}
+        return values, statistics.median(values.values()) if len(values) >= 3 else None
+
+    (early, early_middle), (late, late_middle) = half(False), half(True)
     found = []
     for name, value in levels.items():
         ratio = value / base if base > 0 else None
-        _, late = halves(name)
-        late_ratio = late / base if late is not None and base > 0 else None
-        first = first_halves[name]
-        earlier = first / early_base if first is not None and early_base else None
-        high = ratio is not None and ratio >= min_ratio and value - middle >= min_excess
-        recent = Outlier(name, late if late is not None else value, middle, late_ratio, earlier)
-        if recent.drifting and recent.value - middle >= min_excess:
-            # Show where it stands now, not the average over its way there.
-            found.append(recent)
-        elif high:
+        earlier = None
+        if name in early and early_middle is not None and max(early_middle, floor) > 0:
+            earlier = early[name] / max(early_middle, floor)
+        if name in late and late_middle is not None and max(late_middle, floor) > 0:
+            now = late[name]
+            recent = Outlier(name, now, late_middle, now / max(late_middle, floor), earlier)
+            if recent.drifting and now - late_middle >= min_excess:
+                # Show where it stands now, not the average over its way there.
+                found.append(recent)
+                continue
+        if ratio is not None and ratio >= min_ratio and value - middle >= min_excess:
             found.append(Outlier(name, value, middle, ratio, earlier))
     found.sort(key=lambda o: -(o.ratio or 0))
     return found, middle

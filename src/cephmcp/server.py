@@ -117,17 +117,15 @@ def build_server(
     """Create the server with the tools that the settings permit.
 
     runner, transport and clock exist so that tests can substitute the
-    command line, HTTP and time.
+    command line, HTTP and time. The caller closes the App in the end.
     """
     app = App.create(settings, runner, transport, clock)
 
     @asynccontextmanager
     async def lifespan(_: MCPServer) -> AsyncIterator[App]:
-        # The app is handed to the handlers of a connection as its context.
-        try:
-            yield app
-        finally:
-            await app.http.aclose()
+        # The app is handed to the handlers of a connection as its context. It is
+        # closed by who built the server: the recorder uses it beyond this.
+        yield app
 
     server = MCPServer(
         "cephmcp",
@@ -149,7 +147,7 @@ def build_server(
     iotop.register(server, app)
     slowops.register(server, app)
     raw.register(server, app)
-    runbooks.register(server, app)
+    runbooks.register(server, app, charts_available())
     if charts_available():
         from .tools import charts
 

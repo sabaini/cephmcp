@@ -13,6 +13,7 @@ import math
 import re
 import time
 import warnings
+from dataclasses import dataclass, field
 from typing import Any
 
 with warnings.catch_warnings():
@@ -93,6 +94,13 @@ def _divided(chars: int, places: int) -> float:
     return float(min(int(MANY), math.comb(chars + places, places)))
 
 
+@dataclass
+class Budget:
+    """The seconds that the patterns of one call have together."""
+
+    left: float = field(default_factory=lambda: SECONDS)
+
+
 class Pattern:
     """A pattern that was found to be harmless. For one call: it counts its time.
 
@@ -105,11 +113,13 @@ class Pattern:
         *,
         search: bool = False,
         ignore_case: bool = False,
+        budget: Budget | None = None,
     ):
         self._what, self._search = what, search
         if len(pattern) > MOST_CHARS:
             raise _refuse(what, f"it has more than {MOST_CHARS} characters")
-        flags = re.IGNORECASE if ignore_case else 0
+        # As in Prometheus a `.` fits a line break as well, which a label may have.
+        flags = re.DOTALL | (re.IGNORECASE if ignore_case else 0)
         try:
             self._compiled = re.compile(pattern, flags)
             if search:
@@ -132,13 +142,13 @@ class Pattern:
         if self._ways * _divided(TEXT, self._places) > MOST_STEPS:
             raise _refuse(what, "it has too many repeats to try them all, one after the other")
         self._seen: dict[str, bool] = {}
-        self._left = SECONDS
+        self._budget = budget or Budget()
 
     def fits(self, text: str) -> bool:
         known = self._seen.get(text)
         if known is not None:
             return known
-        if self._left <= 0:
+        if self._budget.left <= 0:
             raise _refuse(self._what, f"it took more than {SECONDS:g} seconds")
         if self._search:
             text_ = text[:TEXT]
@@ -148,6 +158,6 @@ class Pattern:
             text_ = text
         started = time.perf_counter()
         found = (self._compiled.search if self._search else self._compiled.fullmatch)(text_)
-        self._left -= time.perf_counter() - started
+        self._budget.left -= time.perf_counter() - started
         self._seen[text] = found is not None
         return found is not None

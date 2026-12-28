@@ -122,6 +122,7 @@ def advertise(cli: FakeCli, *signatures: str) -> None:
     cli.responses["-h"] = known.rstrip("\n") + "\n" + "".join(f"{s:<40} X\n" for s in signatures)
 
 
+NO_ORCHESTRATOR = "Error ENOENT: No orchestrator configured (try `ceph orch set backend`)"
 GLOBAL_OPTIONS = {"--conf", "--keyring", "--name", "--connect-timeout", "--format"}
 
 
@@ -132,7 +133,7 @@ class FakeCli:
     def __init__(self) -> None:
         self.responses: dict[str, str | Callable[[], str]] = dict(COMMANDS)
         self.microceph: dict[str, str] = {}
-        self.failures: dict[str, tuple[int, str, str]] = {}
+        self.failures: dict[str, tuple[int, str, str]] = {"orch status": (2, NO_ORCHESTRATOR, "")}
         self.calls: list[str] = []
         self.inputs: dict[str, bytes | None] = {}
         self.formats: dict[str, str | None] = {}
@@ -152,6 +153,7 @@ class FakeCli:
                 self.responses.pop(command, None)
 
     def set_json(self, command: str, data: Any) -> None:
+        self.failures.pop(command, None)
         self.responses[command] = json.dumps(data)
 
     def load(self, command: str) -> Any:
@@ -280,6 +282,7 @@ class Harness:
     async def __aexit__(self, *exc: object) -> None:
         assert self._client is not None
         await self._client.__aexit__(None, None, None)
+        await self.app.aclose()
 
     async def tools(self) -> dict[str, Any]:
         assert self._client is not None

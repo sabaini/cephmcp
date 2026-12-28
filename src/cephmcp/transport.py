@@ -101,9 +101,9 @@ def shells(prefix: Sequence[str]) -> int | None:
         words, verb = program.words, program.verb
         while at < len(prefix):
             word = prefix[at]
-            if word == "--" and not verb and words == 0:
-                # What follows is the program.
-                at += 1
+            if word == "--" and not verb:
+                # No options from here on: what words it still takes, then the program.
+                at, words = at + 1 + words, 0
                 break
             if word.startswith("-") and word != "--":
                 if program.never and program.never.fullmatch(word):
@@ -113,7 +113,7 @@ def shells(prefix: Sequence[str]) -> int | None:
                 if word != verb:
                     return None
                 verb, at = "", at + 1
-            elif words and word != "--":
+            elif words:
                 words, at = words - 1, at + 1
             elif name in ("env", "sudo") and _ASSIGNMENT.match(word):
                 at += 1

@@ -23,7 +23,7 @@ OPTIONAL: tuple[tuple[tuple[str, ...], Any], ...] = (
     (("df", "detail"), {}),
     (("status",), {}),
     (("health", "detail"), {}),
-    (("config", "dump"), []),
+    (("config", "dump"), None),
     (("versions",), {}),
     (("osd", "metadata"), []),
     (("mon", "metadata"), []),

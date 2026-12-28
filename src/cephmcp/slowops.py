@@ -13,11 +13,13 @@ the records of the copies, on their own OSDs, tell for which.
 from __future__ import annotations
 
 import json
+import math
 import re
-from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections import Counter, defaultdict
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from .ceph import gather
 from .config import Settings
@@ -25,6 +27,9 @@ from .http import Http, HttpError
 from .metrics import DISCOVERY_TTL, MAX_PROBE_HOSTS, PROBE_TIMEOUT, MetricsHub
 
 READ_TIMEOUT = 10.0
+MOST_SKEW = 10.0
+"""Seconds the clocks of two hosts may be apart before what is told of both together
+is in doubt."""
 
 # Records come from other hosts and end up before a model: nothing passes that
 # isn't formed as the helper forms it.
@@ -96,7 +101,7 @@ def parse(record: Any) -> Operation | None:
     if (
         not texts["request"]
         or not texts["client"]
-        or not all(type(n) in (int, float) for n in numbers)
+        or not all(type(n) in (int, float) and 0 <= n < math.inf for n in numbers)
         or not isinstance(copies, list)
         or not all(type(n) is int and n >= 0 for n in [osd, *copies])
     ):
@@ -212,6 +217,29 @@ def cause(op: Operation, records: Records) -> Cause:
     return Cause((), WAY) if why == WAY else Cause(silent, why)
 
 
+def causes_of(ops: Iterable[Operation], records: Records) -> tuple[dict[str, Cause], set[str]]:
+    """The cause of each operation by its request, and the requests of which it
+    is only the likely one. Where an operation waited for one of several OSDs,
+    the one that others certainly waited for most is taken, if any stands out."""
+    ops = list(ops)
+    causes = {op.request: cause(op, records) for op in ops}
+    certain = Counter(c.osds[0] for op in ops if len((c := causes[op.request]).osds) == 1)
+    part = Counter(osd for op in ops for osd in {op.osd, *op.copies_on})
+    likely = set()
+    for op in ops:
+        its = causes[op.request]
+        if len(its.osds) < 2:
+            continue
+        ranked = sorted(its.osds, key=lambda o: (certain[o], part[o]), reverse=True)
+        first, second = ranked[:2]
+        if (certain[first], part[first]) == (certain[second], part[second]):
+            continue
+        why = records.usual_why(first, op.at)
+        causes[op.request] = Cause((), WAY) if why == WAY else Cause((first,), why)
+        likely.add(op.request)
+    return causes, likely
+
+
 @dataclass
 class Waits:
     """What was waited for at one OSD."""
@@ -225,46 +253,26 @@ class Waits:
     why: dict[str, int] = field(default_factory=lambda: defaultdict(int))
 
 
-def by_osd(ops: Iterable[Operation], records: Records) -> tuple[list[Waits], dict[str, Cause]]:
-    """Per OSD what clients' operations waited for there, most first, and the
-    cause of each by its request. Where it was one of several OSDs, the one that
-    others certainly waited for most is taken, if any stands out."""
-    ops = list(ops)
+def by_osd(
+    ops: Iterable[Operation], causes: Mapping[str, Cause], likely: Collection[str] = ()
+) -> list[Waits]:
+    """Per OSD what these operations waited for there, most first."""
     found: dict[int, Waits] = {}
 
     def of(osd: int) -> Waits:
         return found.setdefault(osd, Waits(osd))
 
-    causes = {op.request: cause(op, records) for op in ops}
     for op in ops:
         for osd in {op.osd, *op.copies_on}:
             of(osd).took_part += 1
         its = causes[op.request]
         if len(its.osds) == 1:
-            of(its.osds[0]).operations += 1
-            of(its.osds[0]).seconds += op.ms / 1000
-            of(its.osds[0]).why[its.why] += 1
-    certain = {osd: waits.operations for osd, waits in found.items()}
-    part = {osd: waits.took_part for osd, waits in found.items()}
-    for op in ops:
-        its = causes[op.request]
-        if len(its.osds) < 2:
-            continue
-        ranked = sorted(its.osds, key=lambda o: (certain[o], part[o]), reverse=True)
-        first, second = ranked[:2]
-        if (certain[first], part[first]) == (certain[second], part[second]):
-            continue
-        why = records.usual_why(first, op.at)
-        causes[op.request] = its = Cause((), WAY) if why == WAY else Cause((first,), why)
-        if not its.osds:
-            continue
-        waits = of(first)
-        waits.operations += 1
-        waits.likely += 1
-        waits.seconds += op.ms / 1000
-        waits.why[its.why] += 1
-    ranked_osds = sorted(found.values(), key=lambda w: (-w.seconds, w.osd))
-    return [w for w in ranked_osds if w.operations], causes
+            waits = of(its.osds[0])
+            waits.operations += 1
+            waits.likely += op.request in likely
+            waits.seconds += op.ms / 1000
+            waits.why[its.why] += 1
+    return sorted((w for w in found.values() if w.operations), key=lambda w: (-w.seconds, w.osd))
 
 
 @dataclass
@@ -312,7 +320,8 @@ def ends(
 class HostAnswer:
     host: str
     url: str
-    at: float = 0.0
+    ahead: float = 0.0
+    """Seconds its clock is ahead of this host's, give or take what the answer took."""
     osds: tuple[int, ...] = ()
     operations: list[Operation] = field(default_factory=list)
     problem: str = ""
@@ -324,6 +333,8 @@ class OsdHelpers:
     def __init__(self, settings: Settings, http: Http, metrics: MetricsHub):
         self._settings, self._http, self._metrics = settings, http, metrics
         self._known: list[tuple[str, str]] = []
+        self._answered: set[str] = set()
+        """URLs that a helper answered at: worth waiting longer for."""
         self._known_at = 0.0
 
     async def _candidates(self) -> list[tuple[str, str]]:
@@ -331,9 +342,11 @@ class OsdHelpers:
         s = self._settings
         if s.osd_helper_urls:
             return [(host_in(url), url.rstrip("/")) for url in s.osd_helper_urls]
+        if not s.discover_exporters:
+            return []
         if self._known and self._metrics.now() - self._known_at < DISCOVERY_TTL:
             return self._known
-        hosts = await self._metrics.cluster_hosts()
+        hosts = await self._metrics.cluster_hosts(["osd"])
         return [
             (name, f"http://{f'[{ip}]' if ':' in ip else ip}:{s.osd_helper_port}")
             for ip, name in list(hosts.items())[:MAX_PROBE_HOSTS]
@@ -360,29 +373,38 @@ class OsdHelpers:
             answer.problem = f"HTTP {response.status_code}, not an answer of the helper"
             return answer
         if isinstance(said.get("at"), int | float):
-            answer.at = float(said["at"])
+            answer.ahead = said["at"] - self._metrics.now()
         answer.osds = tuple(o for o in said.get("osds") or [] if type(o) is int)
         answer.operations = [op for r in said["operations"] if (op := parse(r)) is not None]
         return answer
 
     async def read(self) -> list[HostAnswer]:
         """What each host answers, one answer a host. Hosts without a helper have a problem."""
-        known = self._known and self._metrics.now() - self._known_at < DISCOVERY_TTL
         candidates = await self._candidates()
-        timeout = READ_TIMEOUT if known or self._settings.osd_helper_urls else PROBE_TIMEOUT
-        answers = await gather(*[lambda h=h, u=u: self._read(h, u, timeout) for h, u in candidates])
+
+        def patience(url: str) -> float:
+            sure = self._settings.osd_helper_urls or url in self._answered
+            return READ_TIMEOUT if sure else PROBE_TIMEOUT
+
+        answers = await gather(
+            *[lambda h=h, u=u: self._read(h, u, patience(u)) for h, u in candidates]
+        )
+        self._answered = {a.url for a in answers if not a.problem}
         best: dict[str, HostAnswer] = {}
         for answer in answers:
             # By any of its addresses.
             if answer.host not in best or (best[answer.host].problem and not answer.problem):
                 best[answer.host] = answer
-        found = [a for a in best.values() if not a.problem]
-        if found and not known:
-            # A host that didn't answer is asked again: it may be back.
-            self._known = [(a.host, a.url) for a in best.values()]
+        if self._answered and candidates is not self._known:
+            # A host that didn't answer is asked again, at each of its addresses: it may be back.
+            self._known = [
+                (host, url)
+                for host, url in candidates
+                if best[host].problem or url == best[host].url
+            ]
             self._known_at = self._metrics.now()
         return sorted(best.values(), key=lambda a: a.host)
 
 
 def host_in(url: str) -> str:
-    return re.sub(r"^\w+://", "", url).rsplit(":", 1)[0].strip("[]")
+    return urlsplit(url).hostname or url

@@ -10,13 +10,15 @@ so that the result reads as a sequence of events.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
-from .redact import REDACTED, is_sensitive_name, redact_keys, redact_text
+from .redact import REDACTED, is_sensitive_name, redact_text
+from .render import sig
 
 CLUSTER, AUDIT, CONFIG, CRASH, PROGRESS, RECORDER, JOURNAL = (
     "cluster log",
@@ -41,32 +43,44 @@ class Entry:
     until: float | None = None
 
 
-_FORMATS = ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M:%S.%f%z")
+_STAMP = re.compile(
+    r"(?P<day>\d{4}-\d\d-\d\d)[T ](?P<time>\d\d:\d\d:\d\d)(?:\.(?P<fraction>\d+))?"
+    r"\s*(?P<offset>[+-]\d\d:?\d\d)?(?:Z|UTC)?"
+)
 
 
 def parse_stamp(stamp: Any) -> float | None:
     """'2026-11-11T14:06:35.464323+0000' (or with Z, or naive UTC) -> epoch seconds."""
     if isinstance(stamp, int | float):
-        return float(stamp)
-    if not isinstance(stamp, str) or not stamp:
+        return float(stamp) if math.isfinite(stamp) and not isinstance(stamp, bool) else None
+    match = _STAMP.fullmatch(stamp.strip()) if isinstance(stamp, str) else None
+    if match is None:
         return None
-    text = stamp.strip()
-    for fmt in _FORMATS:
-        try:
-            return datetime.strptime(text, fmt).timestamp()
-        except ValueError:
-            continue
     try:
-        naive = datetime.strptime(text[:19].replace(" ", "T"), "%Y-%m-%dT%H:%M:%S")
+        whole = datetime.strptime(
+            f"{match['day']} {match['time']} {match['offset'] or '+0000'}", "%Y-%m-%d %H:%M:%S %z"
+        )
     except ValueError:
         return None
-    return naive.replace(tzinfo=timezone.utc).timestamp()
+    return whole.timestamp() + float(f"0.{match['fraction'] or 0}")
 
 
 def fmt_time(ts: float | None) -> str | None:
+    """'2026-11-11 14:06:35', in UTC; None for what is no time or beyond the calendar."""
     if ts is None:
         return None
-    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def fmt_span(seconds: float) -> str:
+    """5400 -> '1.5h', 200000 -> '2.31d'."""
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return f"{sig(seconds / size)}{unit}"
+    return f"{seconds:.0f}s"
 
 
 # ---------------------------------------------------------------- cluster log
@@ -76,7 +90,6 @@ _NOISE = re.compile(
     r"^overall HEALTH_|^pgmap v|continuing backfill|scrub (starts|ok)$|^OSD bench result|"
     r"^mkfs |^from='|^osdmap e\d+|^fsmap |^mgrmap e\d+|^Standby manager daemon .* started$"
 )
-_HEALTH = re.compile(r"^Health check (failed|update|cleared): .*?\(?([A-Z][A-Z0-9_]{3,})\)?")
 _HEALTH_CODE = re.compile(r"\(([A-Z][A-Z0-9_]{3,})\)$|^Health check cleared: ([A-Z][A-Z0-9_]{3,})")
 _ADDRESSES = re.compile(r" \[v[12]:[^\]]*\]")
 _LEVELS = {"[DBG]": "debug", "[INF]": "info", "[SEC]": "warn", "[WRN]": "warn", "[ERR]": "error"}
@@ -137,13 +150,14 @@ def render_command(command: Mapping[str, Any], *, secrets: bool = False) -> str:
             continue
         if isinstance(value, list):
             value = ",".join(str(v) for v in value)
-        text = str(value)[:80]
+        text = str(value)
         if not secrets:
             if is_sensitive_name(name) or (sensitive and name in _VALUE_ARGS):
                 text = REDACTED
             else:
-                text = redact_keys(text)
-        parts.append(f"{name}={text}")
+                # Before it is cut: half a key isn't recognised as one.
+                text = redact_text(text)
+        parts.append(f"{name}={text[:80]}")
     return " ".join(parts)
 
 
@@ -245,7 +259,7 @@ def progress_entries(progress: Mapping[str, Any] | None) -> list[Entry]:
         start, end = event.get("started_at"), event.get("finished_at")
         if not isinstance(start, int | float) or not event.get("message"):
             continue
-        took = f" (took {_span(end - start)})" if isinstance(end, int | float) else ""
+        took = f" (took {fmt_span(end - start)})" if isinstance(end, int | float) else ""
         out.append(Entry(float(start), PROGRESS, f"{event['message']}{took}"))
     for event in (progress or {}).get("events") or []:
         start = event.get("started_at")
@@ -255,26 +269,19 @@ def progress_entries(progress: Mapping[str, Any] | None) -> list[Entry]:
     return out
 
 
-def _span(seconds: float) -> str:
-    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
-        if seconds >= size:
-            return f"{seconds / size:.3g}{unit}"
-    return f"{seconds:.0f}s"
-
-
 # ------------------------------------------------------------------- merging
 
 
 def collapse(entries: Iterable[Entry]) -> list[Entry]:
     """Time order, with runs of the same kind of entry merged into one."""
     out: list[Entry] = []
-    last: dict[tuple[str, str], int] = {}
+    last: dict[str, int] = {}
+    """Where the latest entry of each source is."""
     for entry in sorted(entries, key=lambda e: e.ts):
-        slot = (entry.source, entry.key)
-        index = last.get(slot)
+        index = last.get(entry.source)
         # Merge with the previous entry of the same kind unless something
         # else from that source happened in between.
-        if entry.key and index is not None and _run_unbroken(out, index, entry.source):
+        if entry.key and index is not None and out[index].key == entry.key:
             previous = out[index]
             out[index] = replace(
                 previous,
@@ -284,12 +291,8 @@ def collapse(entries: Iterable[Entry]) -> list[Entry]:
             )
             continue
         out.append(entry)
-        last[slot] = len(out) - 1
+        last[entry.source] = len(out) - 1
     return out
-
-
-def _run_unbroken(entries: list[Entry], index: int, source: str) -> bool:
-    return all(e.source != source for e in entries[index + 1 :])
 
 
 def describe(entry: Entry) -> str:

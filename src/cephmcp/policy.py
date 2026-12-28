@@ -42,9 +42,11 @@ from __future__ import annotations
 import fnmatch
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal
+
+from anyio import Lock
 
 from .ceph import CephClient, CephError
 from .config import Settings
@@ -172,6 +174,7 @@ DESTRUCTIVE_PATTERNS = (
     "osd pool delete",
     "osd pool rm",
     "osd pool rmsnap",
+    "osd pool force-remove-snap",
     "osd purge*",
     "osd destroy*",
     "osd rm",
@@ -201,6 +204,7 @@ DESTRUCTIVE_PATTERNS = (
     "auth rm",
     "auth del",
     "auth import",
+    "auth rotate",
     "config-key rm",
     "config-key del",
     "config reset",
@@ -385,6 +389,10 @@ def is_read_only(command: str) -> bool:
     return _match(command, READ_ONLY_PATTERNS)
 
 
+def _names_secret(words: Iterable[str | None]) -> bool:
+    return any(is_sensitive_name(word) for word in words if word)
+
+
 def _starts(words: Sequence[str], patterns: Sequence[str]) -> str | None:
     """The first pattern that the leading words match, comparing whole words."""
     for pattern in patterns:
@@ -538,6 +546,7 @@ class Policy:
         self._ceph = ceph
         self._known: dict[str, frozenset[str]] = {}
         self._known_at = 0.0
+        self._asking = Lock()
 
     # ---------------------------------------------------------------- checks
 
@@ -568,16 +577,18 @@ class Policy:
 
     async def known_commands(self) -> dict[str, frozenset[str]]:
         """The live cluster's commands with their argument names, from `ceph -h`."""
-        if self._known and time.monotonic() - self._known_at < KNOWN_TTL:
+        async with self._asking:
+            if self._known and time.monotonic() - self._known_at < KNOWN_TTL:
+                return self._known
+            try:
+                result = await self._ceph.run(["-h"])
+            except CephError:
+                return self._known
+            # A list that is cut would take one command for another.
+            known = {} if result.truncated else parse_help(result.stdout)
+            if known:
+                self._known, self._known_at = known, time.monotonic()
             return self._known
-        try:
-            result = await self._ceph.run(["-h"], check=False)
-        except CephError:
-            return self._known
-        known = parse_help(result.stdout)
-        if known:
-            self._known, self._known_at = known, time.monotonic()
-        return self._known
 
     async def classify_ceph(self, args: Sequence[str]) -> Verdict:
         """Work out what a `ceph <args>` invocation does."""
@@ -615,25 +626,33 @@ class Policy:
             if candidate in known:
                 command = candidate
                 break
-        check_ceph_options(options, command or " ".join(words[:3]), known.get(command))
-        if _starts(words, DESTRUCTIVE_PATTERNS) or dangerous_flag:
-            return Verdict("destructive", command or " ".join(words[:3]))
-        secret = bool(_starts(words, SECRET_PATTERNS)) or any(
-            is_sensitive_name(w) for w in (command or " ".join(words[:3])).split()[1:]
+        label = command or " ".join(words[:3])
+        check_ceph_options(options, label, known.get(command))
+        # `dashboard get-rgw-api-secret-key` hands one out, `set-rgw-api-secret-key` doesn't.
+        secret = bool(_starts(words, SECRET_PATTERNS)) or _names_secret(
+            w for w in label.split()[1:] if not w.startswith(("set-", "reset-"))
         )
-        if command and _match(command, READ_ONLY_PATTERNS):
+        # What follows a command without arguments makes it another one, which the
+        # cluster didn't list: the managers' are missing while none of them is active.
+        only_reads = _match(command, READ_ONLY_PATTERNS) and (
+            bool(known[command]) or words == command.split()
+        )
+        if only_reads:
             # Reading an option or key that is named like a secret reveals it.
-            secret = secret or any(is_sensitive_name(w) for w in words[1:])
-            return Verdict("read", command, secret)
+            secret = secret or _names_secret([*words[1:], *(o.value for o in options)])
+        if _starts(words, DESTRUCTIVE_PATTERNS) or dangerous_flag:
+            return Verdict("destructive", label, secret)
+        if only_reads:
+            return Verdict("read", label, secret)
         # Unknown to the cluster or not on the read-only list: assume it writes.
-        return Verdict("write", command or " ".join(words[:3]), secret, verified=bool(known))
+        return Verdict("write", label, secret, verified=bool(known))
 
     def _classify_tell(self, words: Sequence[str], target: str, dangerous: bool) -> Verdict:
         label = f"{target} {' '.join(words[:2])}"
         if dangerous or _starts(words, DESTRUCTIVE_TELL):
             return Verdict("destructive", label)
         if _starts(words, READ_ONLY_TELL):
-            return Verdict("read", label)
+            return Verdict("read", label, _names_secret(words[1:]))
         return Verdict("write", label)
 
     async def check_ceph(self, args: Sequence[str]) -> Verdict:
@@ -655,6 +674,15 @@ class Policy:
                 "command may name, so it is not a read-only operation. The operator can "
                 "restart the server with --mode admin."
             )
+        self.require(verdict.level, what)
+        return verdict
+
+    def check_microceph(self, args: Sequence[str]) -> Verdict:
+        """The same for a microceph command."""
+        verdict = classify_microceph(args)
+        what = f"`microceph {verdict.command}`"
+        if verdict.secret:
+            self.require_secrets(what)
         self.require(verdict.level, what)
         return verdict
 
@@ -688,7 +716,7 @@ MICROCEPH_WRITE = (
     "cluster maintenance exit",
     "pool set-rf",
     "log set-level",
-    "certificate *",
+    "certificate set",
     "waitready",
 )
 # Everything else (disk remove, cluster remove/join/bootstrap/migrate/sql/export,
@@ -728,7 +756,7 @@ def classify_microceph(args: Sequence[str]) -> Verdict:
             "MicroCeph's own safeguards; run it by hand on the node"
         )
     if _starts(words, MICROCEPH_READ):
-        return Verdict("read", label)
+        return Verdict("read", label, _names_secret(words[2:]))
     if _starts(words, MICROCEPH_WRITE):
         # Preflight checks and dry runs change nothing: but only when the
         # flag is really on. `--dry-run=0` is a real run.

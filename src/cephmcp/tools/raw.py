@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -10,31 +9,43 @@ from pydantic import Field
 
 from .. import guard
 from ..app import App, UsageError
-from ..ceph import CephError
-from ..redact import redact_words
+from ..ceph import CephError, decoded
+from ..policy import split_args
+from ..redact import command_line
 from ..render import table
 
 # Settings and service specifications, whose values may be anything. In Ceph's
 # tables and YAML a value can't be told for sure from what stands around it, so
 # these are read as data, whichever format was asked for.
 AS_DATA = ("dump", "log", "show", "show-with-defaults")
+MOST_ARGS = 1000
+MOST_INPUT = 4 * 1024 * 1024
+"""Characters. A CRUSH map or a service specification has some ten thousand."""
 
 
 def as_data(args: list[str]) -> bool:
-    if args[:2] == ["orch", "ls"]:
+    words, options = split_args(args, "ceph")
+    if any(option.name == "help" for option in options):
+        return False
+    if words[:2] == ["orch", "ls"]:
         # Without arguments it is a table that has no specifications in it.
         return len(args) > 2
-    return args[0] == "config" and args[1:2] != [] and args[1] in AS_DATA
+    if words[:2] == ["config", "get"]:
+        # Of one option it is the bare value, in any format.
+        return len(words) < 4
+    return words[0] == "config" and words[1:2] != [] and words[1] in AS_DATA
 
 
-def check_args(args: list[str]) -> None:
+def check_args(args: list[str], tool: str = "ceph") -> None:
     if not args:
-        raise UsageError("args is empty; give the command words, e.g. ['osd', 'tree']")
+        raise UsageError("args is empty; give the command words, e.g. ['status']")
+    if len(args) > MOST_ARGS:
+        raise UsageError(f"too many arguments; at most {MOST_ARGS}")
     for arg in args:
         if not arg or len(arg) > 4096 or "\x00" in arg or "\n" in arg:
             raise UsageError("each argument must be a non-empty single line")
-    if args[0] == "ceph":
-        raise UsageError("leave out the leading 'ceph'")
+    if args[0] == tool:
+        raise UsageError(f"leave out the leading '{tool}'")
 
 
 def register(server: MCPServer, app: App) -> None:
@@ -102,10 +113,12 @@ def register(server: MCPServer, app: App) -> None:
         stdin = None
         if input:
             app.policy.require("write", "passing input to a command")
+            if len(input) > MOST_INPUT:
+                raise UsageError(f"input is too long; at most {MOST_INPUT} characters")
             argv += ["-i", "-"]
             stdin = input.encode()
         # Nothing is undone from these, so no secret has to be kept either.
-        command = " ".join(["ceph", *redact_words(args)])
+        command = command_line(["ceph", *args])
         structured = not app.settings.allow_secrets and as_data(args)
         decode = format == "json" or structured
         try:
@@ -122,7 +135,7 @@ def register(server: MCPServer, app: App) -> None:
                     "ceph_command",
                     command[:200],
                     commands=[command],
-                    outcome=f"failed: {str(exc)[:300]}",
+                    outcome=f"failed: {exc}",
                     client=guard.client_name(ctx),
                 )
             raise
@@ -135,7 +148,7 @@ def register(server: MCPServer, app: App) -> None:
         if decode and out:
             # Returned as data, so that secrets are masked by field as well.
             try:
-                data = json.loads(out)
+                data = await decoded(out)
             except ValueError:
                 if structured:
                     raise CephError(

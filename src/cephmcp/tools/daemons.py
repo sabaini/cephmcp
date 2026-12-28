@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import time
 from typing import Annotated, Any, Literal
 
 from anyio import sleep
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
+from .. import redact
 from ..app import App, UsageError
 from ..ceph import CephError, gather
 from ..patterns import Pattern
@@ -157,8 +157,9 @@ def register(server: MCPServer, app: App) -> None:
         - no arguments: every setting stored in the cluster configuration database
         - option only: its documentation, type, default and whether it applies at runtime
         - who and option: the value in effect for that daemon or daemon type
-        - who only: all settings that apply to it; with running=true, the values a
-          specific daemon runs with right now
+        - who only: all settings that apply to it
+        - with running=true: the values that the daemon runs with right now, all
+          that aren't the default or only that option
         """
         if who:
             config_who(who)
@@ -181,11 +182,15 @@ def register(server: MCPServer, app: App) -> None:
                 "can_update_at_runtime",
             )
             return compact({k: info.get(k) for k in keep if info.get(k) != ""})
-        if who and option:
+        if running and "." not in (who or ""):
+            raise UsageError("running=true needs one daemon, e.g. who='osd.3'")
+        if who and option and not running:
             value, info = await gather(
                 lambda: config_value(ceph, who, option),
                 lambda: ceph.try_json(["config", "help", option], {}),
             )
+            if redact.is_sensitive_name(option) and not app.settings.allow_secrets:
+                value = redact.REDACTED
             return compact(
                 {
                     "who": who,
@@ -197,13 +202,14 @@ def register(server: MCPServer, app: App) -> None:
                 }
             )
         if who and running:
-            if "." not in who:
-                raise UsageError("running=true needs one daemon, e.g. who='osd.3'")
             shown = await ceph.json(["config", "show", who])
             rows = [
                 {"option": o.get("name"), "value": o.get("value"), "source": o.get("source")}
                 for o in shown or []
+                if option in (None, o.get("name"))
             ]
+            if option and not rows:
+                return {"who": who, "option": option, "note": "runs with the default"}
             return limited(rows, 500, what="options")
         if who:
             settings = await ceph.json(["config", "get", who]) or {}
@@ -264,17 +270,21 @@ def register(server: MCPServer, app: App) -> None:
         target = "mgr" if kind == "mgr" else daemon
 
         async def schema() -> dict[str, Any]:
+            # Only an answer is remembered: the next daemon of the kind may give one.
             if kind not in schemas:
-                schemas[kind] = await ceph.try_json(["tell", target, "perf", "schema"], {}) or {}
+                said = await ceph.try_json(["tell", target, "perf", "schema"])
+                if not isinstance(said, dict) or not said:
+                    return {}
+                schemas[kind] = said
             return schemas[kind]
 
         first, meta = await gather(lambda: tell(target, "perf", "dump"), schema)
         earlier, elapsed = None, 0.0
         if seconds > 0:
-            started = time.monotonic()
+            started = app.clock()
             await sleep(seconds)
             earlier, first = first, await tell(target, "perf", "dump")
-            elapsed = time.monotonic() - started
+            elapsed = app.clock() - started
         rows = perf_rows(
             first or {},
             meta,

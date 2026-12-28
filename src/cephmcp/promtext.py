@@ -91,18 +91,6 @@ def _closing_brace(line: str, start: int) -> int:
     return -1
 
 
-def _to_float(token: str) -> float:
-    try:
-        return float(token)
-    except ValueError:
-        low = token.lower()
-        if low in ("+inf", "inf"):
-            return float("inf")
-        if low == "-inf":
-            return float("-inf")
-        return float("nan")
-
-
 def parse(text: str) -> dict[str, Metric]:
     """Parse exposition text into {metric name: Metric}. Malformed lines are skipped."""
     metrics: dict[str, Metric] = {}
@@ -121,7 +109,8 @@ def parse(text: str) -> dict[str, Metric]:
         return metric
 
     for line in text.splitlines():
-        if not line or line.isspace():
+        line = line.strip()
+        if not line:
             continue
         if line[0] == "#":
             parts = line.split(None, 3)
@@ -139,20 +128,22 @@ def parse(text: str) -> dict[str, Metric]:
                     existing.type, existing.help = mtype or existing.type, mhelp
             continue
 
+        labels: tuple[tuple[str, str], ...] = ()
         brace = line.find("{")
-        space = line.find(" ")
-        if brace != -1 and (space == -1 or brace < space):
+        name, *rest = line.split() if brace < 0 else line[:brace].split() or [""]
+        if brace >= 0 and not rest:
             end = _closing_brace(line, brace)
             if end < 0:
                 continue
-            name = line[:brace].strip()
             labels = _parse_labels(line[brace + 1 : end])
             rest = line[end + 1 :].split()
-        else:
-            fields = line.split()
-            name, labels, rest = fields[0], (), fields[1:]
         if not name or not rest:
             continue
-        get(name).samples.append(Sample(labels, _to_float(rest[0])))
+        try:
+            # Takes NaN and +Inf as well, which are what an exporter may say.
+            value = float(rest[0])
+        except ValueError:
+            continue
+        get(name).samples.append(Sample(labels, value))
 
     return metrics

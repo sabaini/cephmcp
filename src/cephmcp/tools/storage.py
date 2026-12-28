@@ -235,7 +235,7 @@ def register(server: MCPServer, app: App) -> None:
             list[str] | None,
             Field(
                 description="Only PGs whose state includes all of these, e.g. "
-                "['degraded'], ['inactive'], ['backfilling'], ['inconsistent'], "
+                "['degraded'], ['peering'], ['backfilling'], ['inconsistent'], "
                 "['active', 'clean']."
             ),
         ] = None,
@@ -258,13 +258,8 @@ def register(server: MCPServer, app: App) -> None:
         """
         for state in states or []:
             word(state, "PG state")
-        if stuck:
-            data = await ceph.json(["pg", "dump_stuck", stuck])
-            rows = pg_rows((data or {}).get("stuck_pg_stats") or [])
-            if states:
-                rows = [r for r in rows if all(s in r["state"] for s in states)]
-            return limited(rows, limit, what="PGs")
-        if not states and pool is None and osd is None:
+        wanted = {s for state in states or [] for s in state.split("+")}
+        if not states and pool is None and osd is None and stuck is None:
             stat = await ceph.json(["pg", "stat"])
             summary = (stat or {}).get("pg_summary") or stat or {}
             return {
@@ -273,15 +268,32 @@ def register(server: MCPServer, app: App) -> None:
                 "hint": "pass states, pool, osd or stuck to list individual PGs",
             }
         if osd is not None:
-            args = ["pg", "ls-by-osd", f"osd.{osd_id(osd)}"]
+            osd_id(osd)
+        pool_id = None
+        if pool and (stuck or osd is not None):
+            # These commands don't know pools by name.
+            pools = await ceph.json(["osd", "pool", "ls", "detail"]) or []
+            found = [p.get("pool_id") for p in pools if p.get("pool_name") == pool]
+            if not found:
+                raise UsageError(f"no pool named {pool!r}")
+            pool_id = str(found[0])
+        if stuck:
+            args = ["pg", "dump_stuck", stuck]
+        elif osd is not None:
+            args = ["pg", "ls-by-osd", f"osd.{osd}", *sorted(wanted)]
         elif pool:
-            args = ["pg", "ls-by-pool", pool_name(pool)]
+            args = ["pg", "ls-by-pool", pool_name(pool), *sorted(wanted)]
         else:
-            args = ["pg", "ls"]
-        data = await ceph.json([*args, *(states or [])], timeout=120)
-        rows = pg_rows((data or {}).get("pg_stats") or [])
-        if pool and osd is not None:
-            pools = await ceph.json(["osd", "pool", "ls", "detail"])
-            ids = {str(p.get("pool_id")) for p in pools or [] if p.get("pool_name") == pool}
-            rows = [r for r in rows if r["pgid"].split(".")[0] in ids]
-        return limited(rows, limit, what="PGs")
+            args = ["pg", "ls", *sorted(wanted)]
+        data = await ceph.json(args, timeout=120) or {}
+
+        def asked_for(pg: dict[str, Any]) -> bool:
+            # Ceph gives those with any of the states.
+            return (
+                wanted <= set(str(pg.get("state")).split("+"))
+                and (osd is None or osd in (pg.get("acting") or []))
+                and (pool_id is None or str(pg.get("pgid")).split(".")[0] == pool_id)
+            )
+
+        stats = data.get("stuck_pg_stats" if stuck else "pg_stats") or []
+        return limited(pg_rows([pg for pg in stats if asked_for(pg)]), limit, what="PGs")
